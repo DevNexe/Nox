@@ -10,10 +10,10 @@ def _identity(func: F) -> F:
 
 
 try:
-    from numba import njit  # type: ignore
+    from numba import njit
 
     def jit(func: F) -> F:
-        return njit(cache=True)(func)  # type: ignore
+        return njit(cache=True)(func)
 
     NUMBA_AVAILABLE = True
 except Exception:

@@ -43,6 +43,9 @@ KEYWORDS = {
     "len": TokenType.LEN,
     "none": TokenType.NONE,
     "result": TokenType.RETURN,
+    "assert": TokenType.ASSERT,
+    "enum": TokenType.ENUM,
+    "const": TokenType.CONST,
 }
 
 
@@ -138,6 +141,19 @@ class Lexer:
                     i = length
                     break
 
+                if ch == "f" and i + 1 < length and line[i + 1] == '"':
+                    start = i
+                    i += 2
+                    chars = []
+                    while i < length and line[i] != '"':
+                        chars.append(line[i])
+                        i += 1
+                    if i >= length:
+                        raise NoxSyntaxError("Unterminated f-string", current_line_no, start + 1)
+                    i += 1
+                    tokens.append(Token(TokenType.FSTRING, "".join(chars), current_line_no, start + 1))
+                    continue
+
                 if ch.isalpha() or ch == "_":
                     start = i
                     i += 1
@@ -221,30 +237,60 @@ class Lexer:
                     tokens.append(Token(TokenType.STRING, "".join(chars), current_line_no, start + 1))
                     continue
 
+
                 if ch == "+":
-                    i += 1
-                    tokens.append(Token(TokenType.PLUS, "+", current_line_no, col))
+                    if i + 1 < length and line[i + 1] == "+":
+                        i += 2
+                        tokens.append(Token(TokenType.INCREMENT, "++", current_line_no, col))
+                    elif i + 1 < length and line[i + 1] == "=":
+                        i += 2
+                        tokens.append(Token(TokenType.PLUS_EQ, "+=", current_line_no, col))
+                    else:
+                        i += 1
+                        tokens.append(Token(TokenType.PLUS, "+", current_line_no, col))
                     continue
                 if ch == "-":
-                    i += 1
-                    tokens.append(Token(TokenType.MINUS, "-", current_line_no, col))
+                    if i + 1 < length and line[i + 1] == "=":
+                        i += 2
+                        tokens.append(Token(TokenType.MINUS_EQ, "-=", current_line_no, col))
+                    else:
+                        i += 1
+                        tokens.append(Token(TokenType.MINUS, "-", current_line_no, col))
                     continue
                 if ch == "*":
-                    i += 1
-                    tokens.append(Token(TokenType.STAR, "*", current_line_no, col))
+                    if i + 1 < length and line[i + 1] == "*":
+                        i += 2
+                        tokens.append(Token(TokenType.POW, "**", current_line_no, col))
+                    elif i + 1 < length and line[i + 1] == "=":
+                        i += 2
+                        tokens.append(Token(TokenType.STAR_EQ, "*=", current_line_no, col))
+                    else:
+                        i += 1
+                        tokens.append(Token(TokenType.STAR, "*", current_line_no, col))
                     continue
                 if ch == "/":
-                    i += 1
-                    tokens.append(Token(TokenType.SLASH, "/", current_line_no, col))
+                    if i + 1 < length and line[i + 1] == "=":
+                        i += 2
+                        tokens.append(Token(TokenType.SLASH_EQ, "/=", current_line_no, col))
+                    else:
+                        i += 1
+                        tokens.append(Token(TokenType.SLASH, "/", current_line_no, col))
                     continue
 
                 if ch == "=":
-                    if i + 1 < length and line[i + 1] == "=":
+                    if i + 1 < length and line[i + 1] == ">":
+                        i += 2
+                        tokens.append(Token(TokenType.ARROW, "=>", current_line_no, col))
+                    elif i + 1 < length and line[i + 1] == "=":
                         i += 2
                         tokens.append(Token(TokenType.EQEQ, "==", current_line_no, col))
                     else:
                         i += 1
                         tokens.append(Token(TokenType.EQ, "=", current_line_no, col))
+                    continue
+                if ch == "?" and i + 1 < length and line[i + 1] == "?":
+                    i += 2
+                    tokens.append(Token(TokenType.NULL_COALESCE, "??", current_line_no, col))
                     continue
                 if ch == "!" and i + 1 < length and line[i + 1] == "=":
                     i += 2
@@ -259,6 +305,10 @@ class Lexer:
                         tokens.append(Token(TokenType.LT, "<", current_line_no, col))
                     continue
                 if ch == ">":
+                    if i + 1 < length and line[i + 1] == ">":
+                        i += 2
+                        tokens.append(Token(TokenType.ARROW, "=>", current_line_no, col))
+                        continue
                     if i + 1 < length and line[i + 1] == "=":
                         i += 2
                         tokens.append(Token(TokenType.GTE, ">=", current_line_no, col))

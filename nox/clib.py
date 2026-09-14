@@ -54,7 +54,7 @@ def _map_type(type_str: str) -> Any:
 
 def _preprocess_header(header_path: str) -> str:
     try:
-        import pcpp  # type: ignore
+        import pcpp
 
         class _SilentPreprocessor(pcpp.Preprocessor):
             def on_error(self, file, line, msg):
@@ -189,8 +189,6 @@ def _find_lib(base_path: str) -> str:
             if candidate.exists():
                 return str(candidate)
 
-    # Fallback to system dynamic loader search (PATH/system dirs).
-    # This is required for libraries like opengl32.dll on Windows.
     if sys.platform == "win32":
         if p.suffix:
             return p.name

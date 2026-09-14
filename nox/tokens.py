@@ -14,6 +14,7 @@ class TokenType(Enum):
     IDENT = auto()
     NUMBER = auto()
     STRING = auto()
+    FSTRING = auto()
 
     TRUE = auto()
     FALSE = auto()
@@ -51,11 +52,17 @@ class TokenType(Enum):
     INPUT = auto()
     LEN = auto()
     NONE = auto()
+    ASSERT = auto()
+    ENUM = auto()
+    CONST = auto()
 
     PLUS = auto()
     MINUS = auto()
     STAR = auto()
     SLASH = auto()
+    POW = auto()
+    INCREMENT = auto()
+    ARROW = auto()
 
     EQ = auto()
     EQEQ = auto()
@@ -64,6 +71,11 @@ class TokenType(Enum):
     LTE = auto()
     GT = auto()
     GTE = auto()
+    NULL_COALESCE = auto()
+    PLUS_EQ = auto()
+    MINUS_EQ = auto()
+    STAR_EQ = auto()
+    SLASH_EQ = auto()
 
     LPAREN = auto()
     RPAREN = auto()

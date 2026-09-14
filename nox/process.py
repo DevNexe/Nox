@@ -52,7 +52,7 @@ def _make_process_module():
             [cmd, *args],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=False,  # читаем байты
+            text=False,
         )
         return NoxProcess(proc)
 

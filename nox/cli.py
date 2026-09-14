@@ -60,7 +60,7 @@ console = _create_console()
 
 def _exe_dir() -> Path:
     try:
-        import __compiled__  # type: ignore
+        import __compiled__
         import sys
         return Path(sys.executable).parent
     except ImportError:
@@ -100,10 +100,97 @@ def _read_version_from_info_cfg() -> str:
     return "unknown"
 
 
-def run_source(source: str, base_dir: Path | None = None, current_file: Path | None = None) -> None:
+def _default_bytecode_cache_dir(source_file: Path) -> Path:
+    return source_file.parent / "__noxcache__"
+
+
+def _default_bytecode_path(source_file: Path) -> Path:
+    cache_dir = _default_bytecode_cache_dir(source_file)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir / f"{source_file.stem}.noxc"
+
+
+def _library_root() -> Path:
+    exe = Path(sys.argv[0]).resolve()
+    if exe.suffix in (".exe",) or (not exe.suffix and exe.stat().st_mode & 0o111):
+        return exe.parent / "Libraries"
+    return Path(__file__).resolve().parent.parent / "Libraries"
+
+
+def _read_library_meta(path: Path) -> dict[str, str]:
+    meta: dict[str, str] = {}
+    try:
+        for raw in (path / ".nxinfo").read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            meta[key.strip().lower()] = value.strip().strip("'\"")
+    except OSError:
+        pass
+    return meta
+
+
+def _find_library_command(command: str) -> tuple[Path, dict[str, str]] | None:
+    root = _library_root()
+    if not root.exists():
+        return None
+    for library_dir in root.iterdir():
+        if not library_dir.is_dir():
+            continue
+        meta = _read_library_meta(library_dir)
+        if meta.get("command") != command:
+            continue
+        entry = meta.get("entry")
+        if not entry:
+            raise RuntimeError(f"Library '{library_dir.name}' declares a command but no entry")
+        entry_path = (library_dir / entry).resolve()
+        if not entry_path.is_file() or library_dir.resolve() not in entry_path.parents:
+            raise RuntimeError(f"Invalid command entry in library '{library_dir.name}'")
+        return entry_path, meta
+    return None
+
+
+def _run_library_command(command: str, command_args: list[str]) -> int | None:
+    found = _find_library_command(command)
+    if found is None:
+        return None
+    entry_path, _meta = found
+    source = entry_path.read_text(encoding="utf-8")
+    run_source(source, base_dir=entry_path.parent, current_file=entry_path, argv=command_args)
+    return 0
+
+
+def _read_project_config(cwd: Path | None = None) -> dict:
+    import tomllib
+
+    path = (cwd or Path.cwd()) / "nox.toml"
+    if not path.exists():
+        return {}
+    with path.open("rb") as stream:
+        return tomllib.load(stream)
+
+
+def run_source(
+    source: str,
+    base_dir: Path | None = None,
+    current_file: Path | None = None,
+    argv: list[str] | None = None,
+) -> None:
     tokens = Lexer(source).tokenize()
     program = Parser(tokens).parse()
-    Interpreter(base_dir=base_dir, current_file=current_file).run(program)
+
+    if current_file is not None and current_file.suffix.lower() == ".nox":
+        try:
+            from .bytecode import compile_nox_file, is_noxc_current
+
+            compiled_path = _default_bytecode_path(current_file)
+            if not is_noxc_current(source, current_file, compiled_path):
+                compile_nox_file(source, str(current_file), str(compiled_path))
+        except Exception:
+            pass
+
+    Interpreter(base_dir=base_dir, current_file=current_file, argv=argv).run(program)
 
 
 def _indent_width(line: str) -> int:
@@ -387,6 +474,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     run_parser.add_argument("file", help="Path to .nox file or folder")
     subparsers.add_parser("repl", help="Start the Nox REPL")
 
+    dump_parser = subparsers.add_parser("dump", help="Disassemble a .noxc bytecode file into readable instructions")
+    dump_parser.add_argument("file", help="Path to the .noxc file")
+
+    profile_parser = subparsers.add_parser("profile", help="Profile a .nox script")
+    profile_parser.add_argument("file", help="Path to the .nox file")
+
+    compile_parser = subparsers.add_parser("compile", help="Compile a .nox file into a .noxc bytecode file")
+    compile_parser.add_argument("source", help="Path to the .nox source file")
+    compile_parser.add_argument("output", nargs="?", help="Optional output .noxc path")
+
     fmt_parser = subparsers.add_parser("fmt", help="Format .nox files in place")
     fmt_parser.add_argument("targets", nargs="*", help="File or folder paths (if empty, formats all .nox files in current directory)")
 
@@ -397,7 +494,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     pkg_sub = pkg_parser.add_subparsers(dest="pkg_command")
 
     pkg_install = pkg_sub.add_parser("install", help="Install a library from GitHub")
-    pkg_install.add_argument("specs", nargs="+", help="repo | user/repo | GitHub URL")
+    pkg_install.add_argument("specs", nargs="*", help="repo | user/repo | GitHub URL")
 
     pkg_sub.add_parser("list", help="List installed libraries")
 
@@ -417,7 +514,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     test_parser.add_argument("targets", nargs="*", help="Test file or folder paths (if empty, finds tests automatically)")
 
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
-    if raw_argv and raw_argv[0] not in {"run", "package", "repl", "fmt", "format", "lint", "test"} and not raw_argv[0].startswith("-"):
+    builtin_commands = {"run", "package", "repl", "dump", "profile", "fmt", "format", "lint", "test", "compile"}
+    if raw_argv and raw_argv[0] not in builtin_commands and not raw_argv[0].startswith("-"):
+        try:
+            library_result = _run_library_command(raw_argv[0], raw_argv[1:])
+            if library_result is not None:
+                return library_result
+        except NoxSyntaxError as exc:
+            _print_error("SyntaxError", str(exc))
+            return 2
+        except NoxRuntimeError as exc:
+            _print_error(getattr(exc, "display_name", "RuntimeError"), str(exc))
+            return 3
+        except Exception as exc:
+            _print_error("RuntimeError", str(exc))
+            return 3
         raw_argv = ["run", *raw_argv]
     args = parser.parse_args(raw_argv)
 
@@ -427,6 +538,68 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.command is None:
         return _run_repl()
+
+    if args.command == "dump":
+        try:
+            file_path = Path(args.file)
+            if not file_path.exists():
+                raise FileNotFoundError(f"No such file or directory: '{args.file}'")
+            from .bytecode import load_noxc, disassemble
+            code = load_noxc(file_path)
+            for line in disassemble(code):
+                console.print(line)
+            return 0
+        except FileNotFoundError as exc:
+            _print_error("Permission Error", str(exc).replace("[Errno 2] ", ""))
+            return 3
+        except Exception as exc:
+            _print_error("RuntimeError", str(exc))
+            return 3
+
+    if args.command == "profile":
+        try:
+            import cProfile
+            import pstats
+            import time
+
+            source_path = _resolve_run_target(args.file, original_cwd)
+            source = source_path.read_text(encoding="utf-8")
+            profiler = cProfile.Profile()
+            started = time.perf_counter()
+            profiler.runcall(
+                run_source,
+                source,
+                source_path.parent,
+                source_path,
+            )
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            console.print(Text(f"Elapsed: {elapsed_ms:.3f} ms", style="bold cyan"))
+            stats = pstats.Stats(profiler).sort_stats("cumulative")
+            stats.print_stats(15)
+            return 0
+        except Exception as exc:
+            _print_error("RuntimeError", str(exc))
+            return 3
+
+    if args.command == "compile":
+        try:
+            source_path = Path(args.source)
+            if not source_path.exists():
+                raise FileNotFoundError(f"No such file or directory: '{args.source}'")
+            if args.output is None:
+                output_path = str(_default_bytecode_path(source_path))
+            else:
+                output_path = args.output
+            from .bytecode import compile_nox_file
+            compiled = compile_nox_file(source_path.read_text(encoding="utf-8"), str(source_path), output_path)
+            console.print(Text(f"Compiled {source_path} -> {compiled}", style="bold green"))
+            return 0
+        except FileNotFoundError as exc:
+            _print_error("Permission Error", str(exc).replace("[Errno 2] ", ""))
+            return 3
+        except Exception as exc:
+            _print_error("RuntimeError", str(exc))
+            return 3
 
     if args.command in {"fmt", "format"}:
         try:
@@ -465,7 +638,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.command == "package":
         try:
             if args.pkg_command == "install":
-                return package_manager.install(args.specs)
+                specs = args.specs
+                if not specs:
+                    dependencies = _read_project_config(original_cwd).get("dependencies", {})
+                    specs = [str(value) for value in dependencies.values()]
+                if not specs:
+                    _print_error("RuntimeError", "No dependencies found in nox.toml")
+                    return 3
+                return package_manager.install(specs)
             if args.pkg_command == "list":
                 return package_manager.list_packages()
             if args.pkg_command in {"description", "desc"}:
@@ -609,15 +789,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         _print_error("RuntimeError", "missing script path")
         return 3
 
-    output_buffer = io.StringIO()
     resolved_path: Path | None = None
 
     try:
         resolved_path = _resolve_run_target(file_arg, original_cwd)
-        with contextlib.redirect_stdout(output_buffer):
-            source = resolved_path.read_text(encoding="utf-8")
-            run_source(source, base_dir=resolved_path.parent, current_file=resolved_path)
-        sys.stdout.write(output_buffer.getvalue())
+        if resolved_path.suffix.lower() == ".noxc":
+            from .bytecode import load_noxc, VirtualMachine
+            code = load_noxc(resolved_path)
+            vm = VirtualMachine(globals_map={"print": print, "input": input, "len": len})
+            vm.run(code)
+            return 0
+
+        source = resolved_path.read_text(encoding="utf-8")
+        run_source(source, base_dir=resolved_path.parent, current_file=resolved_path)
         return 0
     except KeyboardInterrupt:
         return 0

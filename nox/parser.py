@@ -1,9 +1,14 @@
 ﻿from __future__ import annotations
 
+import re
 from typing import List, Optional
 
 from .ast_nodes import (
     Assign,
+    CompoundAssign,
+    ConstDef,
+    AssignUnpack,
+    Assert,
     AssignIndex,
     AssignAttr,
     Binary,
@@ -20,6 +25,8 @@ from .ast_nodes import (
     Param,
     Expr,
     ExprStmt,
+    EnumDef,
+    FString,
     For,
     GetAttr,
     If,
@@ -45,9 +52,11 @@ from .ast_nodes import (
     Var,
     While,
     StructInit,
+    Ternary,
 )
 from .tokens import Token, TokenType
 from .errors import NoxSyntaxError
+from .lexer import Lexer
 
 
 class Parser:
@@ -64,6 +73,15 @@ class Parser:
             statements.append(self._statement())
         return Program(statements)
 
+    def parse_expression(self) -> Expr:
+        expression = self._expression()
+        while self._match(TokenType.NEWLINE):
+            pass
+        if not self._is_at_end():
+            token = self._peek()
+            raise NoxSyntaxError("Unexpected token in interpolation", token.line, token.column)
+        return expression
+
     def _statement(self) -> Stmt:
         if self._match(TokenType.AT):
             return self._decorated_define()
@@ -73,6 +91,12 @@ class Parser:
             return self._with_loc(self._from_import_stmt(), self._previous())
         if self._match(TokenType.STRUCT):
             return self._with_loc(self._struct_stmt(), self._previous())
+        if self._match(TokenType.ENUM):
+            return self._with_loc(self._enum_stmt(), self._previous())
+        if self._match(TokenType.CONST):
+            name = self._consume(TokenType.IDENT, "Expected constant name").value
+            self._consume(TokenType.EQ, "Expected '=' after constant name")
+            return self._with_loc(ConstDef(name, self._expression()), self._previous())
         if self._match(TokenType.TRAIT):
             return self._with_loc(self._trait_stmt(), self._previous())
         if self._match(TokenType.ASYNC):
@@ -88,6 +112,8 @@ class Parser:
             return self._with_loc(self._with_stmt(), self._previous())
         if self._match(TokenType.RETURN):
             return self._with_loc(self._return_stmt(), self._previous())
+        if self._match(TokenType.ASSERT):
+            return self._with_loc(self._assert_stmt(), self._previous())
         if self._match(TokenType.BREAK):
             return self._with_loc(Break(), self._previous())
         if self._match(TokenType.CONTINUE):
@@ -108,18 +134,32 @@ class Parser:
 
     def _simple_stmt(self) -> Stmt:
         start_token = self._peek()
+        if self._check(TokenType.IDENT) and self._check_next(TokenType.COMMA):
+            names = [self._advance().value]
+            while self._match(TokenType.COMMA):
+                names.append(self._consume(TokenType.IDENT, "Expected name in unpacking assignment").value)
+            self._consume(TokenType.EQ, "Expected '=' after unpacking targets")
+            return self._with_loc(AssignUnpack(names, self._expression()), start_token)
+        if self._check(TokenType.IDENT) and self._check_next_any(
+            TokenType.PLUS_EQ, TokenType.MINUS_EQ, TokenType.STAR_EQ, TokenType.SLASH_EQ, TokenType.INCREMENT
+        ):
+            name = self._advance().value
+            operator = self._advance()
+            if operator.type == TokenType.INCREMENT:
+                value = Literal(1)
+                op = "+"
+            else:
+                value = self._expression()
+                op = operator.value[:-1]
+            return self._with_loc(CompoundAssign(name, op, value), start_token)
         if self._match(TokenType.PRINT):
             values: List[Expr] = []
-            if self._match(TokenType.LPAREN):
-                if not self._check(TokenType.RPAREN):
-                    values.append(self._expression())
-                    while self._match(TokenType.COMMA):
-                        values.append(self._expression())
-                self._consume(TokenType.RPAREN, "Expected ')' after print arguments")
-                return self._with_loc(Print(values), self._previous())
-            values.append(self._expression())
-            while self._match(TokenType.COMMA):
+            self._consume(TokenType.LPAREN, "Expected '(' after display")
+            if not self._check(TokenType.RPAREN):
                 values.append(self._expression())
+                while self._match(TokenType.COMMA):
+                    values.append(self._expression())
+            self._consume(TokenType.RPAREN, "Expected ')' after display arguments")
             return self._with_loc(Print(values), self._previous())
 
         expr = self._expression()
@@ -134,7 +174,40 @@ class Parser:
             token = self._previous()
             raise NoxSyntaxError("Invalid assignment target", token.line, token.column)
 
+        if isinstance(expr, Var) and self._match(TokenType.INCREMENT):
+            return self._with_loc(CompoundAssign(expr.name, "+", Literal(1)), start_token)
+
         return self._with_loc(ExprStmt(expr), start_token)
+
+    def _assert_stmt(self) -> Stmt:
+        condition = self._expression()
+        message = None
+        if self._match(TokenType.COMMA):
+            message = self._expression()
+        return Assert(condition, message)
+
+    def _enum_stmt(self) -> Stmt:
+        name = self._consume(TokenType.IDENT, "Expected enum name").value
+        self._consume(TokenType.COLON, "Expected ':' after enum name")
+        members: List[tuple[str, Optional[Expr]]] = []
+        if self._match(TokenType.NEWLINE):
+            self._consume(TokenType.INDENT, "Expected indented enum body")
+            while not self._check(TokenType.DEDENT) and not self._is_at_end():
+                if self._match(TokenType.NEWLINE, TokenType.SEMICOLON):
+                    continue
+                member = self._consume(TokenType.IDENT, "Expected enum member name").value
+                value = None
+                if self._match(TokenType.EQ):
+                    value = self._expression()
+                members.append((member, value))
+                if self._check(TokenType.NEWLINE):
+                    self._advance()
+            self._consume(TokenType.DEDENT, "Expected end of enum block")
+        else:
+            member = self._consume(TokenType.IDENT, "Expected enum member name").value
+            value = self._expression() if self._match(TokenType.EQ) else None
+            members.append((member, value))
+        return EnumDef(name, members)
 
     def _import_stmt(self) -> Stmt:
         module = self._module_path("Expected module name after connect")
@@ -185,11 +258,11 @@ class Parser:
             count = self._expression()
             self._consume(TokenType.COLON, "Expected ':' after repeat times condition")
             body = self._block(allow_multiple=False)
-            return RepeatTimes(count, body)
+            return RepeatTimes(count, body, self._loop_else())
         condition = self._expression()
         self._consume(TokenType.COLON, "Expected ':' after repeat condition")
         body = self._block(allow_multiple=False)
-        return While(condition, body)
+        return While(condition, body, self._loop_else())
 
     def _for_stmt(self) -> Stmt:
         name_token = self._consume(TokenType.IDENT, "Expected loop variable after 'for'")
@@ -197,7 +270,13 @@ class Parser:
         iterable = self._expression()
         self._consume(TokenType.COLON, "Expected ':' after for expression")
         body = self._block(allow_multiple=False)
-        return For(name_token.value, iterable, body)
+        return For(name_token.value, iterable, body, self._loop_else())
+
+    def _loop_else(self) -> Optional[List[Stmt]]:
+        if not self._match(TokenType.ELSE):
+            return None
+        self._consume(TokenType.COLON, "Expected ':' after loop else")
+        return self._block(allow_multiple=False)
 
     def _match_stmt(self) -> Stmt:
         value = self._expression()
@@ -281,6 +360,9 @@ class Parser:
         self._consume(TokenType.LPAREN, "Expected '(' after function name")
         params = self._parse_params()
         self._consume(TokenType.RPAREN, "Expected ')' after parameters")
+        if self._match(TokenType.MINUS):
+            self._consume(TokenType.GT, "Expected '>' in return annotation")
+            self._consume(TokenType.IDENT, "Expected return type name")
         self._consume(TokenType.COLON, "Expected ':' after function signature")
         body = self._block()
         return Define(name, params, body, is_async=is_async, decorators=decorators)
@@ -403,6 +485,10 @@ class Parser:
         return statements
 
     def _expression(self) -> Expr:
+        if self._check(TokenType.IDENT) and self._check_next(TokenType.ARROW):
+            name = self._advance().value
+            self._advance()
+            return Lambda([Param(name)], self._expression())
         if self._match(TokenType.LAMBDA):
             params = self._parse_params()
             self._consume(TokenType.COLON, "Expected ':' after lambda parameters")
@@ -418,6 +504,10 @@ class Parser:
             self._skip_newlines()
             right = self._and()
             expr = Binary(expr, op, right)
+        if self._match(TokenType.IF):
+            condition = self._or()
+            self._consume(TokenType.ELSE, "Expected 'else' in ternary expression")
+            expr = Ternary(condition, expr, self._or())
         return expr
 
     def _and(self) -> Expr:
@@ -433,7 +523,7 @@ class Parser:
     def _equality(self) -> Expr:
         self._skip_newlines()
         expr = self._comparison()
-        while self._match(TokenType.EQEQ, TokenType.NEQ):
+        while self._match(TokenType.EQEQ, TokenType.NEQ, TokenType.NULL_COALESCE):
             op = self._previous().value
             self._skip_newlines()
             right = self._comparison()
@@ -443,7 +533,7 @@ class Parser:
     def _comparison(self) -> Expr:
         self._skip_newlines()
         expr = self._term()
-        while self._match(TokenType.LT, TokenType.LTE, TokenType.GT, TokenType.GTE):
+        while self._match(TokenType.LT, TokenType.LTE, TokenType.GT, TokenType.GTE, TokenType.IN):
             op = self._previous().value
             self._skip_newlines()
             right = self._term()
@@ -462,12 +552,18 @@ class Parser:
 
     def _factor(self) -> Expr:
         self._skip_newlines()
-        expr = self._unary()
+        expr = self._power()
         while self._match(TokenType.STAR, TokenType.SLASH):
             op = self._previous().value
             self._skip_newlines()
-            right = self._unary()
+            right = self._power()
             expr = Binary(expr, op, right)
+        return expr
+
+    def _power(self) -> Expr:
+        expr = self._unary()
+        if self._match(TokenType.POW):
+            expr = Binary(expr, "**", self._power())
         return expr
 
     def _unary(self) -> Expr:
@@ -482,6 +578,19 @@ class Parser:
         return self._primary()
 
     def _primary(self) -> Expr:
+        if self._match(TokenType.FSTRING):
+            raw = self._previous().value
+            parts: List[object] = []
+            cursor = 0
+            for match in re.finditer(r"\{([^{}]+)\}", raw):
+                if match.start() > cursor:
+                    parts.append(raw[cursor : match.start()])
+                expression_tokens = Lexer(match.group(1)).tokenize()
+                parts.append(Parser(expression_tokens).parse_expression())
+                cursor = match.end()
+            if cursor < len(raw):
+                parts.append(raw[cursor:])
+            return self._postfix(FString(parts))
         if self._match(TokenType.NUMBER, TokenType.STRING):
             expr: Expr = Literal(self._previous().value)
             return self._postfix(expr)
@@ -594,10 +703,13 @@ class Parser:
                 vararg_seen = True
             else:
                 name = self._consume(TokenType.IDENT, "Expected parameter name").value
+                annotation = None
+                if self._match(TokenType.COLON):
+                    annotation = self._consume(TokenType.IDENT, "Expected parameter type name").value
                 default = None
                 if self._match(TokenType.EQ):
                     default = self._expression()
-                params.append(Param(name=name, default=default, is_vararg=False))
+                params.append(Param(name=name, default=default, is_vararg=False, annotation=annotation))
             if not self._match(TokenType.COMMA):
                 break
             if self._check(TokenType.RPAREN):
@@ -610,18 +722,29 @@ class Parser:
                 token = self._previous()
                 self.bracket_depth += 1
                 args: List[Expr] = []
+                keywords: List[tuple[str, Expr]] = []
                 self._skip_newlines()
                 if not self._check(TokenType.RPAREN):
-                    args.append(self._expression())
+                    if self._check(TokenType.IDENT) and self._check_next(TokenType.EQ):
+                        key = self._advance().value
+                        self._advance()
+                        keywords.append((key, self._expression()))
+                    else:
+                        args.append(self._expression())
                     while self._match(TokenType.COMMA):
                         self._skip_newlines()
                         if self._check(TokenType.RPAREN):
                             break
-                        args.append(self._expression())
+                        if self._check(TokenType.IDENT) and self._check_next(TokenType.EQ):
+                            key = self._advance().value
+                            self._advance()
+                            keywords.append((key, self._expression()))
+                        else:
+                            args.append(self._expression())
                 self._skip_newlines()
                 self._consume(TokenType.RPAREN, "Expected ')' after arguments")
                 self.bracket_depth -= 1
-                expr = self._with_expr_loc(Call(expr, args), token)
+                expr = self._with_expr_loc(Call(expr, args, keywords), token)
                 continue
             if self._match(TokenType.LBRACKET):
                 token = self._previous()
@@ -761,6 +884,9 @@ class Parser:
         if self.current + 1 >= len(self.tokens):
             return False
         return self.tokens[self.current + 1].type == t
+
+    def _check_next_any(self, *types: TokenType) -> bool:
+        return self.current + 1 < len(self.tokens) and self.tokens[self.current + 1].type in types
 
     def _advance(self) -> Token:
         if not self._is_at_end():

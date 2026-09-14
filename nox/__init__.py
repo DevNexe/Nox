@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-__all__ = ["lexer", "parser", "interpreter", "ast_nodes"]
+__all__ = ["lexer", "parser", "interpreter", "ast_nodes", "bytecode"]
 
 
 def _read_version() -> str:

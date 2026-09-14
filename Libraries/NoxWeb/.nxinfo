@@ -1,7 +1,0 @@
-﻿name = "NoxWeb"
-version = "0.1.1"
-description = "README.md"
-entry = "main.nox"
-min_nox_version = "0.1.0"
-author = "DevNexe"
-license = "MIT"

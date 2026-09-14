@@ -20,6 +20,37 @@ class Assign(Stmt):
 
 
 @dataclass
+class CompoundAssign(Stmt):
+    name: str
+    op: str
+    value: Expr
+
+
+@dataclass
+class ConstDef(Stmt):
+    name: str
+    value: Expr
+
+
+@dataclass
+class AssignUnpack(Stmt):
+    names: List[str]
+    value: Expr
+
+
+@dataclass
+class Assert(Stmt):
+    condition: Expr
+    message: Optional[Expr] = None
+
+
+@dataclass
+class EnumDef(Stmt):
+    name: str
+    members: List[tuple[str, Optional[Expr]]]
+
+
+@dataclass
 class Print(Stmt):
     values: List[Expr]
 
@@ -41,6 +72,7 @@ class If(Stmt):
 class While(Stmt):
     condition: Expr
     body: List[Stmt]
+    else_body: Optional[List[Stmt]] = None
 
 
 @dataclass
@@ -48,6 +80,7 @@ class For(Stmt):
     name: str
     iterable: Expr
     body: List[Stmt]
+    else_body: Optional[List[Stmt]] = None
 
 
 @dataclass
@@ -97,6 +130,7 @@ class AssignIndex(Stmt):
 class RepeatTimes(Stmt):
     count: Expr
     body: List[Stmt]
+    else_body: Optional[List[Stmt]] = None
 
 
 @dataclass
@@ -169,6 +203,13 @@ class Binary(Expr):
 
 
 @dataclass
+class Ternary(Expr):
+    condition: Expr
+    then_expr: Expr
+    else_expr: Expr
+
+
+@dataclass
 class Unary(Expr):
     op: str
     expr: Expr
@@ -188,6 +229,7 @@ class Var(Expr):
 class Call(Expr):
     callee: Expr
     args: List[Expr]
+    keywords: List[tuple[str, Expr]] = None
 
 
 @dataclass
@@ -231,6 +273,11 @@ class Lambda(Expr):
 
 
 @dataclass
+class FString(Expr):
+    parts: List[Any]
+
+
+@dataclass
 class Await(Expr):
     expr: Expr
 
@@ -240,6 +287,7 @@ class Param:
     name: str
     default: Optional[Expr] = None
     is_vararg: bool = False
+    annotation: Optional[str] = None
 
 
 @dataclass

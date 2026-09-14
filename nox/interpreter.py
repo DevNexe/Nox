@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Callable
+import os
 import threading
 import urllib.request
 import urllib.error
@@ -17,6 +18,10 @@ _ssl_ctx.verify_mode = _ssl.CERT_NONE
 
 from .ast_nodes import (
     Assign,
+    CompoundAssign,
+    ConstDef,
+    AssignUnpack,
+    Assert,
     AssignIndex,
     AssignAttr,
     Binary,
@@ -33,6 +38,8 @@ from .ast_nodes import (
     Param,
     Expr,
     ExprStmt,
+    FString,
+    EnumDef,
     For,
     GetAttr,
     If,
@@ -59,6 +66,7 @@ from .ast_nodes import (
     While,
     StructInit,
     ExprStmt,
+    Ternary,
 )
 from .errors import (
     NoxRuntimeError,
@@ -71,6 +79,7 @@ from .errors import (
     StackFrame,
 )
 from .jit import jit, NUMBA_AVAILABLE
+from .bytecode import BytecodeCompiler, VirtualMachine
 
 
 @jit
@@ -192,9 +201,9 @@ class Function:
     line: Optional[int] = None
     column: Optional[int] = None
 
-    def call(self, interpreter: "Interpreter", args: List[Any]) -> Any:
+    def call(self, interpreter: "Interpreter", args: List[Any], kwargs: Dict[str, Any] | None = None) -> Any:
         local = Environment(values={}, parent=self.closure)
-        bound = interpreter._bind_args(self.params, args, local)
+        bound = interpreter._bind_args(self.params, args, local, kwargs or {})
         for name, value in bound.items():
             local.set(name, value)
         result = interpreter._exec_function_body(self.body, local)
@@ -256,8 +265,8 @@ class BoundMethod:
     function: Function
     instance: Instance
 
-    def call(self, interpreter: "Interpreter", args: List[Any]) -> Any:
-        return self.function.call(interpreter, [self.instance] + args)
+    def call(self, interpreter: "Interpreter", args: List[Any], kwargs: Dict[str, Any] | None = None) -> Any:
+        return self.function.call(interpreter, [self.instance] + args, kwargs)
 
 
 @dataclass
@@ -415,14 +424,21 @@ class Interpreter:
         base_dir: Optional[Path] = None,
         module_cache: Optional[Dict[str, Module]] = None,
         current_file: Optional[Path] = None,
+        argv: Optional[List[str]] = None,
     ) -> None:
         self.base_dir = base_dir
         self.current_file = current_file
+        self.argv = list(argv or [])
         self.module_cache = module_cache if module_cache is not None else {}
         self.builtins = {
-            "input": lambda: input(),
+            "input": lambda prompt="": input(prompt),
+            "argv": self.argv,
             "len": lambda x: len(x),
             "range": self._builtin_range,
+            "any": lambda values: any(values),
+            "all": lambda values: all(values),
+            "enumerate": lambda values: list(enumerate(values)),
+            "zip": lambda *values: list(zip(*values)),
             "sleep": self._builtin_sleep,
             "open": self._builtin_open,
             "create_task": self._builtin_create_task,
@@ -430,7 +446,9 @@ class Interpreter:
             "run_async": self._builtin_run_async,
             "none": None,
         }
+        self.use_bytecode = os.getenv("NOX_USE_BYTECODE", "1").lower() in {"1", "true", "yes", "on"}
         self.env = Environment(values=dict(self.builtins))
+        self.constants: set[str] = set()
         self.call_stack: List[StackFrame] = []
         self.module_line: Optional[int] = None
         self.module_column: Optional[int] = None
@@ -438,12 +456,90 @@ class Interpreter:
         self.stdlib_modules: Dict[str, Module] = {}
         self._install_stdlib()
 
-        # Make http, string, fs globally available
         self.builtins["http"] = self.env.get("http")
         self.builtins["string"] = self.env.get("string")
         self.builtins["fs"] = self.env.get("fs")
 
+    def _can_use_bytecode(self, program: Program) -> bool:
+        if not self.use_bytecode:
+            return False
+
+        supported = (Assign, CompoundAssign, ConstDef, Print, ExprStmt, Return, If, While, RepeatTimes, For, Define)
+        expr_supported = (Literal, Var, Binary, Call, ListLiteral, FString, Ternary, GetAttr, Lambda)
+
+        def _allowed_expr(expr: Any) -> bool:
+            if isinstance(expr, expr_supported):
+                if isinstance(expr, Binary):
+                    return _allowed_expr(expr.left) and _allowed_expr(expr.right)
+                if isinstance(expr, Call):
+                    return (not expr.keywords
+                            and _allowed_expr(expr.callee)
+                            and all(_allowed_expr(arg) for arg in expr.args))
+                if isinstance(expr, ListLiteral):
+                    return all(_allowed_expr(item) for item in expr.items)
+                if isinstance(expr, FString):
+                    return all(_allowed_expr(item) for item in expr.parts if not isinstance(item, str))
+                if isinstance(expr, Ternary):
+                    return (_allowed_expr(expr.condition)
+                            and _allowed_expr(expr.then_expr)
+                            and _allowed_expr(expr.else_expr))
+                if isinstance(expr, GetAttr):
+                    return _allowed_expr(expr.target)
+                if isinstance(expr, Lambda):
+                    return all(_allowed_stmt(child) for child in [Return(expr.body)])
+                return True
+            return False
+
+        def _allowed_stmt(stmt: Any) -> bool:
+            if not isinstance(stmt, supported):
+                return False
+            if isinstance(stmt, Assign):
+                return _allowed_expr(stmt.value)
+            if isinstance(stmt, CompoundAssign):
+                return _allowed_expr(stmt.value)
+            if isinstance(stmt, ConstDef):
+                return _allowed_expr(stmt.value)
+            if isinstance(stmt, Print):
+                for value in stmt.values:
+                    if not _allowed_expr(value):
+                        return False
+                return True
+            if isinstance(stmt, Return):
+                return stmt.value is None or _allowed_expr(stmt.value)
+            if isinstance(stmt, Define):
+                return all(_allowed_stmt(child) for child in stmt.body)
+            if isinstance(stmt, If):
+                return (_allowed_expr(stmt.condition)
+                        and all(_allowed_stmt(child) for child in stmt.then_body)
+                        and all(_allowed_expr(cond) and all(_allowed_stmt(child) for child in body)
+                                for cond, body in stmt.elif_parts)
+                        and (stmt.else_body is None or all(_allowed_stmt(child) for child in stmt.else_body)))
+            if isinstance(stmt, While):
+                return (stmt.else_body is None
+                        and _allowed_expr(stmt.condition)
+                        and all(_allowed_stmt(child) for child in stmt.body))
+            if isinstance(stmt, RepeatTimes):
+                return (stmt.else_body is None
+                        and _allowed_expr(stmt.count)
+                        and all(_allowed_stmt(child) for child in stmt.body))
+            if isinstance(stmt, For):
+                return (stmt.else_body is None
+                        and _allowed_expr(stmt.iterable)
+                        and all(_allowed_stmt(child) for child in stmt.body))
+            return False
+
+        return all(_allowed_stmt(stmt) for stmt in program.statements)
+
     def run(self, program: Program) -> None:
+        if self._can_use_bytecode(program):
+            code = BytecodeCompiler().compile(program)
+            vm = VirtualMachine(globals_map=self.env.values)
+            result = vm.run(code)
+            self.env.values.update(vm.globals)
+            if result is not None:
+                return result
+            return None
+
         for stmt in program.statements:
             self._exec_with_loc(stmt)
 
@@ -478,8 +574,46 @@ class Interpreter:
 
     def _exec(self, stmt: Stmt) -> None:
         if isinstance(stmt, Assign):
+            if stmt.name in self.constants:
+                raise RuntimeError(f"Cannot reassign constant '{stmt.name}'")
             value = self._eval(stmt.value)
             self.env.set(stmt.name, value)
+            return
+        if isinstance(stmt, CompoundAssign):
+            if stmt.name in self.constants:
+                raise RuntimeError(f"Cannot reassign constant '{stmt.name}'")
+            current = self.env.get(stmt.name)
+            self.env.set(stmt.name, self._apply_binary(current, stmt.op, self._eval(stmt.value)))
+            return
+        if isinstance(stmt, ConstDef):
+            if stmt.name in self.constants:
+                raise RuntimeError(f"Constant '{stmt.name}' is already defined")
+            self.env.set(stmt.name, self._eval(stmt.value))
+            self.constants.add(stmt.name)
+            return
+        if isinstance(stmt, AssignUnpack):
+            values = self._eval(stmt.value)
+            if isinstance(values, (str, bytes)) or not hasattr(values, "__iter__"):
+                raise RuntimeError("Cannot unpack this value")
+            unpacked = list(values)
+            if len(unpacked) != len(stmt.names):
+                raise RuntimeError(f"Expected {len(stmt.names)} values, got {len(unpacked)}")
+            for name, value in zip(stmt.names, unpacked):
+                self.env.set(name, value)
+            return
+        if isinstance(stmt, Assert):
+            if not self._truthy(self._eval(stmt.condition)):
+                message = self._eval(stmt.message) if stmt.message is not None else "Assertion failed"
+                raise AssertionError(message)
+            return
+        if isinstance(stmt, EnumDef):
+            values: Dict[str, Any] = {}
+            next_value = 0
+            for member, value_expr in stmt.members:
+                value = self._eval(value_expr) if value_expr is not None else next_value
+                values[member] = value
+                next_value = value + 1 if isinstance(value, int) else next_value + 1
+            self.env.set(stmt.name, Module(stmt.name, values))
             return
         if isinstance(stmt, AssignIndex):
             target = self._eval(stmt.target)
@@ -582,28 +716,37 @@ class Interpreter:
                 self._exec_block(stmt.else_body)
             return
         if isinstance(stmt, While):
+            completed = True
             while self._truthy(self._eval(stmt.condition)):
                 try:
                     self._exec_block(stmt.body)
                 except ContinueSignal:
                     continue
                 except BreakSignal:
+                    completed = False
                     break
+            if completed and stmt.else_body is not None:
+                self._exec_block(stmt.else_body)
             return
         if isinstance(stmt, RepeatTimes):
             count = self._eval(stmt.count)
             if not isinstance(count, int):
                 raise RuntimeError("repeat times expects an integer")
+            completed = True
             for _ in range(count):
                 try:
                     self._exec_block(stmt.body)
                 except ContinueSignal:
                     continue
                 except BreakSignal:
+                    completed = False
                     break
+            if completed and stmt.else_body is not None:
+                self._exec_block(stmt.else_body)
             return
         if isinstance(stmt, For):
             iterable = self._eval(stmt.iterable)
+            completed = True
             for item in iterable:
                 self.env.set(stmt.name, item)
                 try:
@@ -611,7 +754,10 @@ class Interpreter:
                 except ContinueSignal:
                     continue
                 except BreakSignal:
+                    completed = False
                     break
+            if completed and stmt.else_body is not None:
+                self._exec_block(stmt.else_body)
             return
         if isinstance(stmt, Match):
             value = self._eval(stmt.value)
@@ -707,21 +853,26 @@ class Interpreter:
         if isinstance(expr, Call):
             callee = self._eval(expr.callee)
             args = [self._eval(arg) for arg in expr.args]
+            kwargs = {name: self._eval(value) for name, value in (expr.keywords or [])}
             if isinstance(callee, Function):
-                return self._call_function(callee, args, expr)
+                return self._call_function(callee, args, expr, kwargs)
             if isinstance(callee, BoundMethod):
-                return self._call_function(callee.function, [callee.instance] + args, expr)
+                return self._call_function(callee.function, [callee.instance] + args, expr, kwargs)
             if isinstance(callee, Class):
                 return self._call_class(callee, args, expr)
             if isinstance(callee, StructType):
                 return callee.call(self, args)
             if callable(callee):
+                if kwargs:
+                    return callee(*args, **kwargs)
                 return callee(*args)
             raise RuntimeError("Can only call functions")
         if isinstance(expr, Lambda):
             body_stmt = Return(expr.body)
             func = Function("<lambda>", expr.params, [body_stmt], self.env, is_async=False)
             return func
+        if isinstance(expr, FString):
+            return "".join(part if isinstance(part, str) else str(self._eval(part)) for part in expr.parts)
         if isinstance(expr, Await):
             value = self._eval(expr.expr)
             if isinstance(value, Task):
@@ -755,17 +906,6 @@ class Interpreter:
             stop = self._eval(expr.stop) if expr.stop is not None else None
             step = self._eval(expr.step) if expr.step is not None else None
             return target[start:stop:step]
-        if isinstance(expr, GetAttr):
-            target = self._eval(expr.target)
-            if isinstance(target, Instance):
-                return target.get(expr.name)
-            if isinstance(target, StructInstance):
-                return target.get(expr.name)
-            if isinstance(target, Module):
-                return target.get(expr.name)
-            if hasattr(target, expr.name):
-                return getattr(target, expr.name)
-            raise RuntimeError("Attribute access only works on class instances")
         if isinstance(expr, Unary):
             right = self._eval(expr.expr)
             if expr.op == "-":
@@ -782,49 +922,62 @@ class Interpreter:
                 return self._truthy(left) and self._truthy(right)
             if expr.op == "or":
                 return self._truthy(left) or self._truthy(right)
-            if expr.op == "+":
-                if _is_number(left) and _is_number(right):
-                    return _add_num(left, right) if NUMBA_AVAILABLE else left + right
-                return left + right
-            if expr.op == "-":
-                if _is_number(left) and _is_number(right):
-                    return _sub_num(left, right) if NUMBA_AVAILABLE else left - right
-                return left - right
-            if expr.op == "*":
-                if _is_number(left) and _is_number(right):
-                    return _mul_num(left, right) if NUMBA_AVAILABLE else left * right
-                return left * right
-            if expr.op == "/":
-                if _is_number(left) and _is_number(right):
-                    if right == 0:
-                        raise ZeroDivisionError("division by zero")
-                    return _div_num(left, right) if NUMBA_AVAILABLE else left / right
-                return left / right
-            if expr.op == "==":
-                return left == right
-            if expr.op == "!=":
-                return left != right
-            if expr.op == "<":
-                if _is_number(left) and _is_number(right):
-                    return _lt_num(left, right) if NUMBA_AVAILABLE else left < right
-                return left < right
-            if expr.op == "<=":
-                if _is_number(left) and _is_number(right):
-                    return _lte_num(left, right) if NUMBA_AVAILABLE else left <= right
-                return left <= right
-            if expr.op == ">":
-                if _is_number(left) and _is_number(right):
-                    return _gt_num(left, right) if NUMBA_AVAILABLE else left > right
-                return left > right
-            if expr.op == ">=":
-                if _is_number(left) and _is_number(right):
-                    return _gte_num(left, right) if NUMBA_AVAILABLE else left >= right
-                return left >= right
-            raise RuntimeError(f"Unknown binary operator {expr.op}")
+            if expr.op == "??":
+                return right if left is None else left
+            if expr.op == "in":
+                return left in right
+            return self._apply_binary(left, expr.op, right)
+        if isinstance(expr, Ternary):
+            return self._eval(expr.then_expr) if self._truthy(self._eval(expr.condition)) else self._eval(expr.else_expr)
+        if isinstance(expr, GetAttr):
+            target = self._eval(expr.target)
+            if isinstance(target, str):
+                string_methods = {
+                    "trim": lambda: target.strip(),
+                    "contains": lambda value: value in target,
+                    "ends_with": lambda value: target.endswith(value),
+                    "starts_with": lambda value: target.startswith(value),
+                }
+                if expr.name in string_methods:
+                    return string_methods[expr.name]
+            if isinstance(target, Instance):
+                return target.get(expr.name)
+            if isinstance(target, StructInstance):
+                return target.get(expr.name)
+            if isinstance(target, Module):
+                return target.get(expr.name)
+            if hasattr(target, expr.name):
+                return getattr(target, expr.name)
+            raise RuntimeError("Attribute access only works on class instances")
         raise RuntimeError(f"Unknown expression {expr}")
 
     def _truthy(self, value: Any) -> bool:
         return bool(value)
+
+    def _apply_binary(self, left: Any, op: str, right: Any) -> Any:
+        if op == "+":
+            return left + right
+        if op == "-":
+            return left - right
+        if op == "*":
+            return left * right
+        if op == "/":
+            return left / right
+        if op == "**":
+            return left ** right
+        if op == "==":
+            return left == right
+        if op == "!=":
+            return left != right
+        if op == "<":
+            return left < right
+        if op == "<=":
+            return left <= right
+        if op == ">":
+            return left > right
+        if op == ">=":
+            return left >= right
+        raise RuntimeError(f"Unknown binary operator {op}")
 
     def _match_any_pattern(self, patterns: List[Expr], value: Any) -> bool:
         for pattern in patterns:
@@ -1174,9 +1327,11 @@ class Interpreter:
                 return
 
     def _install_stdlib(self) -> None:
+        import datetime as _datetime
         import math as _math
         import json as _json
         import os as _os
+        import random as _random
         import time as _time
         from . import process as _process_module
         from . import compiler as _compiler_module
@@ -1244,6 +1399,34 @@ class Interpreter:
             },
         )
 
+        random_mod = _module(
+            "random",
+            {
+                "random": _random.random,
+                "randint": _random.randint,
+                "choice": _random.choice,
+                "shuffle": _random.shuffle,
+            },
+        )
+
+        datetime_mod = _module(
+            "datetime",
+            {
+                "now": lambda: _datetime.datetime.now().isoformat(),
+                "today": lambda: _datetime.date.today().isoformat(),
+            },
+        )
+
+        path_mod = _module(
+            "path",
+            {
+                "join": lambda *parts: str(Path(*[str(part) for part in parts])),
+                "basename": lambda value: Path(str(value)).name,
+                "dirname": lambda value: str(Path(str(value)).parent),
+                "exists": lambda value: Path(str(value)).exists(),
+            },
+        )
+
         http_mod = _module(
             "http",
             {
@@ -1289,6 +1472,9 @@ class Interpreter:
             "json": json_mod,
             "fs": fs_mod,
             "os": os_mod,
+            "random": random_mod,
+            "datetime": datetime_mod,
+            "path": path_mod,
             "http": http_mod,
             "async": async_mod,
             "Async": async_mod,
@@ -1302,14 +1488,14 @@ class Interpreter:
             "clib": clib_mod,
         }
 
-        # Make http, string, fs globally available without connect
         self.env.set("http", http_mod)
         self.env.set("string", string_mod)
         self.env.set("fs", fs_mod)
 
-    def _bind_args(self, params: List[Param], args: List[Any], env: Environment) -> Dict[str, Any]:
+    def _bind_args(self, params: List[Param], args: List[Any], env: Environment, kwargs: Dict[str, Any] | None = None) -> Dict[str, Any]:
         bound: Dict[str, Any] = {}
         positional = list(args)
+        keywords = dict(kwargs or {})
         vararg_name = None
 
         for param in params:
@@ -1331,10 +1517,19 @@ class Interpreter:
                 continue
             if positional:
                 bound[param.name] = positional.pop(0)
+            elif param.name in keywords:
+                bound[param.name] = keywords.pop(param.name)
             elif param.default is not None:
                 bound[param.name] = self._eval_in_env(param.default, env)
             else:
                 raise RuntimeError("Missing required argument")
+        if keywords:
+            raise RuntimeError(f"Unexpected keyword argument '{next(iter(keywords))}'")
+        for param in params:
+            if param.annotation and param.name in bound:
+                expected = {"int": int, "float": float, "string": str, "bool": bool}.get(param.annotation)
+                if expected is not None and not isinstance(bound[param.name], expected):
+                    raise TypeError(f"Argument '{param.name}' expected {param.annotation}")
         return bound
 
     def _eval_in_env(self, expr: Expr, env: Environment) -> Any:
@@ -1354,13 +1549,13 @@ class Interpreter:
                 if klass.get_method(method) is None:
                     raise RuntimeError(f"Class '{klass.name}' missing trait method '{method}'")
 
-    def _call_function(self, function: Function, args: List[Any], call_expr: Expr) -> Any:
+    def _call_function(self, function: Function, args: List[Any], call_expr: Expr, kwargs: Dict[str, Any] | None = None) -> Any:
         line = getattr(call_expr, "line", None)
         column = getattr(call_expr, "column", None)
         file_name = function.file or (str(self.current_file) if self.current_file is not None else "<module>")
         self.call_stack.append(StackFrame(file_name, line, column, function.name))
         try:
-            return function.call(self, args)
+            return function.call(self, args, kwargs)
         finally:
             self.call_stack.pop()
 
