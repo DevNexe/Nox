@@ -186,6 +186,12 @@ Full documentation is distributed as the `NoxDocs` package.
 
 ---
 
+## Libraries
+
+> 📦 Official Nox libraries (NoxWeb, NoxDocs, etc.) are published at **[github.com/devnexe-alt](https://github.com/devnexe-alt)**.
+
+---
+
 ## Project Status
 
 Nox is under active development. The runtime utilizes both an AST interpreter and a bytecode Virtual Machine (VM). Advanced constructs may temporarily fall back to the AST interpreter.
