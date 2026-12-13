@@ -1,201 +1,91 @@
 <div align="center">
 
-<img src="nox/icon.ico" alt="Nox Logo" width="120" />
+<img src="nox/icon.ico" alt="Nox logo" width="100" />
 
 # Nox
 
-**A clean, expressive programming language — built from scratch.**
+A Python-like scripting language for writing and running your own programs.
 
+[![Latest release](https://img.shields.io/github/v/release/devnexe/nox?label=latest%20release)](https://github.com/devnexe/nox/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.12%2B-blue)](https://python.org)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-blue)](#)
 
 </div>
 
----
+## Download Nox
 
-## What is Nox?
+Nox is available as a standalone app for Windows and Linux. These builds do not require Python.
 
-Nox is a Python-like scripting language with its own parser, interpreter, bytecode compiler, and virtual machine.
+- [Download for Windows](https://github.com/devnexe/nox/releases/latest/download/nox_windows.zip)
+- [Download for Linux](https://github.com/devnexe/nox/releases/latest/download/nox_linux.tar.gz)
+- [See all releases](https://github.com/devnexe/nox/releases)
 
-## Requirements
+The current release is an alpha version and is under active development.
 
-- Python 3.12+ (if building/running from source)
-- Windows or Linux
+## Run your first script
 
-## Quick Start
+Create a file called `hello.nox` and add:
 
-Choose one of two ways to use Nox: **Standalone Executable** (no Python required) or **From Source**.
-
-### Option A: Standalone Executable (Recommended for users)
-
-Download the prebuilt binary (`nox.exe` on Windows, `nox` on Linux) and run it directly:
-
-```bash
-nox hello.nox
-```
-
-> **Note:** The standalone release contains only the Nox runtime. Libraries like `NoxDocs` are installed separately.
-
-### Option B: From Source (Recommended for developers)
-
-1. Clone the repository and run setup:
-   ```bash
-   git clone https://github.com/devnexe/nox
-   cd nox
-   python setup.py
-   ```
-   *The setup script creates a `.venv` and installs required dependencies.*
-
-2. Activate the virtual environment:
-   - **Windows (PowerShell):** `.venv\Scripts\Activate.ps1`
-   - **Windows (CMD):** `.venv\Scripts\Activate.bat`
-   - **Linux:** `source .venv/bin/activate`
-
-3. Run Nox via Python:
-   ```bash
-   python -m nox hello.nox
-   ```
-
----
-
-## Usage
-
-> Replace `nox` with `python -m nox` if running from source without an active alias/binary.
-
-### Run Your First Script
-
-1. Create a file named `hello.nox`:
-   ```nox
-   name = input("What's your name? ")
-   display("Hello, " + name)
-   ```
-
-2. Execute the script:
-   ```bash
-   nox hello.nox
-   ```
-
-3. Launch the REPL (Interactive Mode):
-   ```bash
-   nox
-   ```
-
-### Running a Project Directory
-
-Run a directory directly:
-```bash
-nox my_project
-```
-Nox automatically looks for an entry point in this order: `__main__.nox` → `main.nox` → `app.nox`.
-
-### Command Line Reference
-
-| Command | Description |
-| :--- | :--- |
-| `nox script.nox` | Execute a script |
-| `nox` | Launch the REPL |
-| `nox dump file.noxc` | Display bytecode instructions |
-| `nox profile script.nox` | Profile script performance |
-| `nox fmt script.nox` | Format script source code |
-| `nox lint script.nox` | Run linter on script |
-| `nox test` | Run test suite |
-| `nox package list` | List installed packages |
-| `nox package install` | Install dependencies from `nox.toml` |
-| `nox package install <pkg>`| Install a specific package |
-
----
-
-## Project Configuration
-
-Create a `nox.toml` file in your project root:
-
-```toml
-[project]
-name = "my-app"
-version = "0.1.0"
-
-[dependencies]
-# NoxWeb = "devnexe-alt/NoxWeb"
-```
-
-Install configured dependencies:
-```bash
-nox package install
-```
-
-### Library Commands (`.nxinfo`)
-
-Libraries can expose custom CLI commands using a `.nxinfo` manifest:
-
-```ini
-name = NoxDocs
-entry = main.nox
-command = docs
-```
-
-Once installed, invoke the library command directly:
-```bash
-nox docs
-```
-
-Arguments passed after the command are available inside the script via the `argv` list:
 ```nox
-if len(argv) > 0:
-    display(argv[0])
+name = input("What's your name? ")
+display("Hello, " + name)
 ```
 
----
+Open a terminal in the folder where you saved the file, then run Nox.
 
-## Bytecode Cache
+**Windows (PowerShell):**
 
-Nox automatically compiles scripts and caches bytecode alongside source files:
-
-```text
-project/
-├── app.nox
-└── __noxcache__/
-    ├── app.noxc
-    └── app.noxc.sha256
+```powershell
+.\nox.exe hello.nox
 ```
 
-*The cache is managed internally and does not require manual intervention.*
+**Linux:**
 
----
+```bash
+./nox hello.nox
+```
+
+The program asks for your name and prints a greeting.
+
+## Interactive mode
+
+Start Nox without a filename to open the interactive prompt:
+
+```bash
+nox
+```
+
+Type a Nox statement and press Enter to run it. On Windows, use `.\nox.exe` if the current folder is not in your PATH.
+
+## Useful commands
+
+| Command | What it does |
+| --- | --- |
+| `nox hello.nox` | Run a Nox script |
+| `nox` | Open the interactive prompt |
+| `nox fmt hello.nox` | Format a script |
+| `nox lint hello.nox` | Check a script |
+| `nox profile hello.nox` | Show profiling information |
+
+On Windows, replace `nox` with `.\nox.exe` if needed.
 
 ## Documentation
 
-Full documentation is distributed as the `NoxDocs` package.
+Install the documentation package and start its local guide:
 
-1. Install the documentation package:
-   ```bash
-   nox package install NoxDocs
-   ```
-   *(For compiled binaries, `NoxDocs` must be installed in the same directory as the executable).*
+```bash
+nox package install NoxDocs
+nox docs
+```
 
-2. Launch the documentation server:
-   ```bash
-   nox docs
-   ```
+Then open [http://127.0.0.1:8080](http://127.0.0.1:8080) in your browser. The guide covers syntax, functions, control flow, and the standard library.
 
-3. Open **http://127.0.0.1:8080** in your browser to access guides on:
-   - Getting Started & Syntax
-   - Types & Functions
-   - Control Flow
-   - Standard Library & NoxWeb
+More Nox libraries are available from [devnexe-alt on GitHub](https://github.com/devnexe-alt).
 
----
+## Need help?
 
-## Libraries
-
-> 📦 Official Nox libraries (NoxWeb, NoxDocs, etc.) are published at **[github.com/devnexe-alt](https://github.com/devnexe-alt)**.
-
----
-
-## Project Status
-
-Nox is under active development. The runtime utilizes both an AST interpreter and a bytecode Virtual Machine (VM). Advanced constructs may temporarily fall back to the AST interpreter.
+- Browse the [Nox repository](https://github.com/devnexe/nox)
+- Report a problem or ask a question in [Issues](https://github.com/devnexe/nox/issues)
 
 ## License
 
-Distributed under the MIT License. See [`LICENSE`](LICENSE) for details.
+Nox is distributed under the MIT License. See [LICENSE](LICENSE).
