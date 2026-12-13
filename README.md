@@ -6,6 +6,8 @@
 
 A Python-like scripting language for writing and running your own programs.
 
+Created by [@DevNexe](https://github.com/DevNexe).
+
 [![Latest release](https://img.shields.io/github/v/release/devnexe/nox?label=latest%20release)](https://github.com/devnexe/nox/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -84,6 +86,7 @@ More Nox libraries are available from [devnexe-alt on GitHub](https://github.com
 ## Need help?
 
 - Browse the [Nox repository](https://github.com/devnexe/nox)
+- Visit [@DevNexe's GitHub profile](https://github.com/DevNexe)
 - Report a problem or ask a question in [Issues](https://github.com/devnexe/nox/issues)
 
 ## License
