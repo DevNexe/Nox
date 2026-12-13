@@ -36,6 +36,24 @@ class ConstDef(Stmt):
 class AssignUnpack(Stmt):
     names: List[str]
     value: Expr
+    star_name: Optional[str] = None
+    star_index: Optional[int] = None
+
+
+@dataclass
+class ScopeDecl(Stmt):
+    kind: str
+    names: List[str]
+
+
+@dataclass
+class Raise(Stmt):
+    value: Optional[Expr]
+
+
+@dataclass
+class YieldStmt(Stmt):
+    value: Optional[Expr]
 
 
 @dataclass
@@ -81,6 +99,7 @@ class For(Stmt):
     iterable: Expr
     body: List[Stmt]
     else_body: Optional[List[Stmt]] = None
+    names: Optional[List[str]] = None
 
 
 @dataclass
@@ -136,7 +155,7 @@ class RepeatTimes(Stmt):
 @dataclass
 class Try(Stmt):
     try_body: List[Stmt]
-    except_body: Optional[List[Stmt]]
+    except_body: Optional[List[tuple[Optional[Expr], Optional[str], List[Stmt]]]]
     finally_body: Optional[List[Stmt]]
 
 
@@ -145,6 +164,7 @@ class ClassDef(Stmt):
     name: str
     methods: List[Define]
     parent: Optional[str] = None
+    parents: Optional[List[str]] = None
     traits: List[str] = None
 
 
@@ -189,6 +209,8 @@ class With(Stmt):
     expr: Expr
     name: str
     body: List[Stmt]
+    items: Optional[List[tuple[Expr, str]]] = None
+    is_async: bool = False
 
 
 class Expr:
@@ -230,6 +252,34 @@ class Call(Expr):
     callee: Expr
     args: List[Expr]
     keywords: List[tuple[str, Expr]] = None
+    star_args: List[Expr] = None
+    star_kwargs: List[Expr] = None
+
+
+@dataclass
+class NamedExpr(Expr):
+    name: str
+    value: Expr
+
+
+@dataclass
+class CompareChain(Expr):
+    operands: List[Expr]
+    operators: List[str]
+
+
+@dataclass
+class Starred(Expr):
+    expr: Expr
+    is_keyword: bool = False
+
+
+@dataclass
+class Comprehension(Expr):
+    kind: str
+    value: Expr
+    key: Optional[Expr]
+    clauses: List[tuple[str, Expr, List[Expr], bool]]
 
 
 @dataclass
@@ -288,6 +338,8 @@ class Param:
     default: Optional[Expr] = None
     is_vararg: bool = False
     annotation: Optional[str] = None
+    is_kwarg: bool = False
+    is_kwonly: bool = False
 
 
 @dataclass

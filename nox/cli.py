@@ -10,6 +10,8 @@ from .errors import NoxSyntaxError, NoxRuntimeError
 from . import __version__
 from . import package as package_manager
 from .formatter import format_targets
+from .static_analysis import undefined_names
+from .debug import configure_debug
 import sys
 from rich.console import Console
 from rich.text import Text
@@ -460,6 +462,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     import io
     import sys
 
+    from .file_associations import register_file_associations_on_first_launch
+
+    register_file_associations_on_first_launch()
     original_cwd = Path.cwd()
 
     parser = argparse.ArgumentParser(prog="nox", description="Run Nox .nox scripts")
@@ -472,9 +477,16 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     run_parser = subparsers.add_parser("run", help="Run a .nox script or folder")
     run_parser.add_argument("file", help="Path to .nox file or folder")
+    run_parser.add_argument(
+        "--debug",
+        nargs="?",
+        const="core",
+        choices=("core",),
+        help="Enable detailed runtime logs (core)",
+    )
     subparsers.add_parser("repl", help="Start the Nox REPL")
 
-    dump_parser = subparsers.add_parser("dump", help="Disassemble a .noxc bytecode file into readable instructions")
+    dump_parser = subparsers.add_parser("dump", help="Write readable bytecode instructions to a neighboring .dump file")
     dump_parser.add_argument("file", help="Path to the .noxc file")
 
     profile_parser = subparsers.add_parser("profile", help="Profile a .nox script")
@@ -531,6 +543,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 3
         raw_argv = ["run", *raw_argv]
     args = parser.parse_args(raw_argv)
+    configure_debug(getattr(args, "debug", None))
 
     if args.version:
         console.print(f"Nox version: {_read_version_from_info_cfg()}")
@@ -546,8 +559,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 raise FileNotFoundError(f"No such file or directory: '{args.file}'")
             from .bytecode import load_noxc, disassemble
             code = load_noxc(file_path)
-            for line in disassemble(code):
-                console.print(line)
+            dump_path = Path(f"{file_path}.dump")
+            dump_path.write_text("\n".join(disassemble(code)) + "\n", encoding="utf-8")
+            console.print(Text(f"Bytecode dump saved to {dump_path}", style="green"))
             return 0
         except FileNotFoundError as exc:
             _print_error("Permission Error", str(exc).replace("[Errno 2] ", ""))
@@ -668,6 +682,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 return 0
 
             errors_found = False
+            warnings_found = False
             console.print(Text(f"Linting {len(targets)} file(s)...", style="bold cyan"))
             
             for target_path in targets:
@@ -683,10 +698,19 @@ def main(argv: Optional[list[str]] = None) -> int:
                 try:
                     source = path.read_text(encoding="utf-8")
                     tokens = Lexer(source).tokenize()
-                    Parser(tokens).parse()
+                    program = Parser(tokens).parse()
+                    unresolved = undefined_names(program)
                     text = Text(f"  {path}: ")
                     text.append("OK", style="green")
                     console.print(text)
+                    for name, line in unresolved:
+                        warning = Text(f"    {path}")
+                        if line is not None:
+                            warning.append(f":{line}")
+                        warning.append(": WARNING", style="yellow")
+                        warning.append(f" Possibly undefined name '{name}'")
+                        console.print(warning)
+                        warnings_found = True
                 except NoxSyntaxError as exc:
                     text = Text(f"  {path}: ")
                     text.append("ERROR", style="red")
@@ -703,6 +727,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             if errors_found:
                 console.print(Text("Linting completed with errors.", style="bold red"))
                 return 1
+            elif warnings_found:
+                console.print(Text("Linting completed with warnings.", style="bold yellow"))
+                return 0
             else:
                 console.print(Text("All files passed linting.", style="bold green"))
                 return 0
@@ -794,10 +821,64 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         resolved_path = _resolve_run_target(file_arg, original_cwd)
         if resolved_path.suffix.lower() == ".noxc":
-            from .bytecode import load_noxc, VirtualMachine
+            from .bytecode import (
+                UnsupportedBytecodeError,
+                VirtualMachine,
+                compile_nox_file,
+                is_noxc_current,
+                load_noxc,
+            )
+            import logging
+
+            logger = logging.getLogger("nox.vm")
+            source_path = resolved_path.with_suffix(".nox")
+            source = None
+            if source_path.is_file():
+                source = source_path.read_text(encoding="utf-8")
+                if not is_noxc_current(source, source_path, resolved_path):
+                    logger.log(
+                        5,
+                        "compiled file is stale; rebuilding from source=%s",
+                        source_path,
+                    )
+                    try:
+                        compile_nox_file(source, str(source_path), str(resolved_path))
+                    except NotImplementedError as exc:
+                        logger.log(
+                            5,
+                            "cannot compile source for VM (%s); running source with AST",
+                            exc,
+                        )
+                        run_source(
+                            source,
+                            base_dir=source_path.parent,
+                            current_file=source_path,
+                        )
+                        return 0
+
             code = load_noxc(resolved_path)
-            vm = VirtualMachine(globals_map={"print": print, "input": input, "len": len})
-            vm.run(code)
+            logger.log(5, "dispatch compiled_file=%s engine=vm", resolved_path)
+            runtime = Interpreter(base_dir=resolved_path.parent, current_file=resolved_path)
+            vm = VirtualMachine(
+                globals_map=runtime.env.values,
+                call_handler=runtime._invoke_callable,
+                attribute_handler=runtime._get_vm_attribute,
+            )
+            try:
+                vm.run(code)
+            except UnsupportedBytecodeError as exc:
+                if source is None:
+                    logger.warning(
+                        "VM cannot execute compiled file (%s); source is unavailable for AST fallback",
+                        exc,
+                    )
+                    raise
+                logger.log(
+                    5,
+                    "VM cannot execute compiled file (%s); running source with AST",
+                    exc,
+                )
+                run_source(source, base_dir=source_path.parent, current_file=source_path)
             return 0
 
         source = resolved_path.read_text(encoding="utf-8")

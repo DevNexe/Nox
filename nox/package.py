@@ -188,7 +188,10 @@ def _validate_entry_file(base_dir: Path, meta: dict[str, str]) -> Path:
     entry = meta.get("entry")
     if not entry:
         raise RuntimeError("Library .nxinfo must declare entry")
-    entry_path = (base_dir / entry).resolve()
+    package_root = base_dir.resolve()
+    entry_path = (package_root / entry).resolve()
+    if not entry_path.is_relative_to(package_root):
+        raise RuntimeError("Library entry must stay inside the library directory")
     if not entry_path.exists() or not entry_path.is_file():
         raise RuntimeError(f"Library entry file not found: {entry}")
     return entry_path

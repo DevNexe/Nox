@@ -8,6 +8,8 @@ from .ast_nodes import (
     CompoundAssign,
     ConstDef,
     AssignUnpack,
+    ScopeDecl,
+    Raise,
     Assert,
     AssignIndex,
     AssignAttr,
@@ -53,6 +55,11 @@ from .ast_nodes import (
     While,
     StructInit,
     Ternary,
+    NamedExpr,
+    CompareChain,
+    Starred,
+    Comprehension,
+    YieldStmt,
 )
 from .tokens import Token, TokenType
 from .errors import NoxSyntaxError
@@ -79,7 +86,7 @@ class Parser:
             pass
         if not self._is_at_end():
             token = self._peek()
-            raise NoxSyntaxError("Unexpected token in interpolation", token.line, token.column)
+            raise NoxSyntaxError("Invalid syntax", token.line, token.column)
         return expression
 
     def _statement(self) -> Stmt:
@@ -97,11 +104,25 @@ class Parser:
             name = self._consume(TokenType.IDENT, "Expected constant name").value
             self._consume(TokenType.EQ, "Expected '=' after constant name")
             return self._with_loc(ConstDef(name, self._expression()), self._previous())
+        if self._match(TokenType.GLOBAL, TokenType.NONLOCAL):
+            kind = "global" if self._previous().type == TokenType.GLOBAL else "nonlocal"
+            names = [self._consume(TokenType.IDENT, "Expected variable name").value]
+            while self._match(TokenType.COMMA):
+                names.append(self._consume(TokenType.IDENT, "Expected variable name").value)
+            return self._with_loc(ScopeDecl(kind, names), self._previous())
+        if self._match(TokenType.RAISE):
+            value = None if self._check(TokenType.NEWLINE) else self._expression()
+            return self._with_loc(Raise(value), self._previous())
+        if self._match(TokenType.YIELD):
+            value = None if self._check(TokenType.NEWLINE) else self._expression()
+            return self._with_loc(YieldStmt(value), self._previous())
         if self._match(TokenType.TRAIT):
             return self._with_loc(self._trait_stmt(), self._previous())
         if self._match(TokenType.ASYNC):
             if self._match(TokenType.DEFINE):
                 return self._with_loc(self._define_stmt(is_async=True), self._previous())
+            if self._match(TokenType.WITH):
+                return self._with_loc(self._with_stmt(is_async=True), self._previous())
             token = self._peek()
             raise NoxSyntaxError("Expected define after async", token.line, token.column)
         if self._match(TokenType.DEFINE):
@@ -134,20 +155,43 @@ class Parser:
 
     def _simple_stmt(self) -> Stmt:
         start_token = self._peek()
-        if self._check(TokenType.IDENT) and self._check_next(TokenType.COMMA):
-            names = [self._advance().value]
-            while self._match(TokenType.COMMA):
-                names.append(self._consume(TokenType.IDENT, "Expected name in unpacking assignment").value)
+        if (self._check(TokenType.IDENT) and self._check_next(TokenType.COMMA)) or self._check(TokenType.STAR):
+            names: List[str] = []
+            star_name = None
+            star_index = None
+            while True:
+                if self._match(TokenType.STAR):
+                    if star_name is not None:
+                        token = self._previous()
+                        raise NoxSyntaxError("Only one starred target is allowed", token.line, token.column)
+                    star_name = self._consume(TokenType.IDENT, "Expected name after '*' in unpacking").value
+                    star_index = len(names)
+                else:
+                    names.append(self._consume(TokenType.IDENT, "Expected name in unpacking assignment").value)
+                if not self._match(TokenType.COMMA):
+                    break
+                if self._check(TokenType.EQ):
+                    break
             self._consume(TokenType.EQ, "Expected '=' after unpacking targets")
-            return self._with_loc(AssignUnpack(names, self._expression()), start_token)
+            return self._with_loc(AssignUnpack(names, self._expression(), star_name, star_index), start_token)
         if self._check(TokenType.IDENT) and self._check_next_any(
-            TokenType.PLUS_EQ, TokenType.MINUS_EQ, TokenType.STAR_EQ, TokenType.SLASH_EQ, TokenType.INCREMENT
+            TokenType.PLUS_EQ, TokenType.MINUS_EQ, TokenType.STAR_EQ, TokenType.SLASH_EQ,
+            TokenType.FLOOR_DIV_EQ, TokenType.MODULO_EQ, TokenType.POW_EQ,
+            TokenType.AMP_EQ, TokenType.PIPE_EQ, TokenType.CARET_EQ,
+            TokenType.LSHIFT_EQ, TokenType.RSHIFT_EQ, TokenType.INCREMENT
         ):
             name = self._advance().value
             operator = self._advance()
             if operator.type == TokenType.INCREMENT:
                 value = Literal(1)
                 op = "+"
+            elif operator.type in {TokenType.FLOOR_DIV_EQ, TokenType.MODULO_EQ, TokenType.POW_EQ,
+                                   TokenType.AMP_EQ, TokenType.PIPE_EQ, TokenType.CARET_EQ,
+                                   TokenType.LSHIFT_EQ, TokenType.RSHIFT_EQ}:
+                value = self._expression()
+                op = {TokenType.FLOOR_DIV_EQ: "//", TokenType.MODULO_EQ: "%", TokenType.POW_EQ: "**",
+                      TokenType.AMP_EQ: "&", TokenType.PIPE_EQ: "|", TokenType.CARET_EQ: "^",
+                      TokenType.LSHIFT_EQ: "<<", TokenType.RSHIFT_EQ: ">>"}[operator.type]
             else:
                 value = self._expression()
                 op = operator.value[:-1]
@@ -266,11 +310,14 @@ class Parser:
 
     def _for_stmt(self) -> Stmt:
         name_token = self._consume(TokenType.IDENT, "Expected loop variable after 'for'")
+        names = [name_token.value]
+        while self._match(TokenType.COMMA):
+            names.append(self._consume(TokenType.IDENT, "Expected loop variable after ','").value)
         self._consume(TokenType.IN, "Expected 'in' after loop variable")
         iterable = self._expression()
         self._consume(TokenType.COLON, "Expected ':' after for expression")
         body = self._block(allow_multiple=False)
-        return For(name_token.value, iterable, body, self._loop_else())
+        return For(name_token.value, iterable, body, self._loop_else(), names)
 
     def _loop_else(self) -> Optional[List[Stmt]]:
         if not self._match(TokenType.ELSE):
@@ -289,13 +336,11 @@ class Parser:
             while self._match(TokenType.COMMA):
                 patterns.append(self._expression())
             self._consume(TokenType.COLON, "Expected ':' after case pattern")
-            self._consume(TokenType.NEWLINE, "Expected newline after ':'")
             body = self._block()
             cases.append((patterns, body))
         otherwise_body = None
         if self._match(TokenType.ELSE):
             self._consume(TokenType.COLON, "Expected ':' after else")
-            self._consume(TokenType.NEWLINE, "Expected newline after ':'")
             otherwise_body = self._block()
         self._consume(TokenType.DEDENT, "Expected end of match block")
         return Match(value, cases, otherwise_body)
@@ -303,24 +348,34 @@ class Parser:
     def _try_stmt(self) -> Stmt:
         self._consume(TokenType.COLON, "Expected ':' after try")
         try_body = self._block()
-        except_body = None
+        except_body: List[tuple[Optional[Expr], Optional[str], List[Stmt]]] = []
         finally_body = None
-        if self._match(TokenType.EXCEPT):
+        while self._match(TokenType.EXCEPT):
+            error_type = None
+            error_name = None
+            if not self._check(TokenType.COLON):
+                error_type = self._expression()
+                if self._match(TokenType.AS):
+                    error_name = self._consume(TokenType.IDENT, "Expected exception variable").value
             self._consume(TokenType.COLON, "Expected ':' after except")
-            except_body = self._block()
+            except_body.append((error_type, error_name, self._block()))
         if self._match(TokenType.FINALLY):
             self._consume(TokenType.COLON, "Expected ':' after finally")
             finally_body = self._block()
-        if except_body is None and finally_body is None:
+        if not except_body and finally_body is None:
             token = self._previous()
             raise NoxSyntaxError("Expected except or finally after try block", token.line, token.column)
-        return Try(try_body, except_body, finally_body)
+        return Try(try_body, except_body or None, finally_body)
 
     def _class_stmt(self) -> Stmt:
         name = self._consume(TokenType.IDENT, "Expected class name").value
         parent = None
+        parents: List[str] = []
         if self._match(TokenType.LPAREN):
             parent = self._consume(TokenType.IDENT, "Expected parent class name").value
+            parents.append(parent)
+            while self._match(TokenType.COMMA):
+                parents.append(self._consume(TokenType.IDENT, "Expected parent class name").value)
             self._consume(TokenType.RPAREN, "Expected ')' after parent class")
         self._consume(TokenType.COLON, "Expected ':' after class name")
         methods: List[Define] = []
@@ -353,7 +408,7 @@ class Parser:
                 if self._match(TokenType.DEFINE):
                     methods.append(self._define_stmt())
                     continue
-        return ClassDef(name, methods, parent=parent, traits=traits)
+        return ClassDef(name, methods, parent=parent, parents=parents, traits=traits)
 
     def _define_stmt(self, is_async: bool = False, decorators: Optional[List[Expr]] = None) -> Stmt:
         name = self._consume(TokenType.IDENT, "Expected function name").value
@@ -412,13 +467,18 @@ class Parser:
                 break
         return StructDef(name, fields)
 
-    def _with_stmt(self) -> Stmt:
-        expr = self._expression()
-        self._consume(TokenType.AS, "Expected 'as' after with expression")
-        name = self._consume(TokenType.IDENT, "Expected name after 'as'").value
+    def _with_stmt(self, is_async: bool = False) -> Stmt:
+        items: List[tuple[Expr, str]] = []
+        while True:
+            expr = self._expression()
+            self._consume(TokenType.AS, "Expected 'as' after with expression")
+            name = self._consume(TokenType.IDENT, "Expected name after 'as'").value
+            items.append((expr, name))
+            if not self._match(TokenType.COMMA):
+                break
         self._consume(TokenType.COLON, "Expected ':' after with statement")
         body = self._block(allow_multiple=False)
-        return With(expr, name, body)
+        return With(items[0][0], items[0][1], body, items, is_async)
 
     def _trait_stmt(self) -> Stmt:
         name = self._consume(TokenType.IDENT, "Expected trait name").value
@@ -441,7 +501,6 @@ class Parser:
                         self._consume(TokenType.IDENT, "Expected parameter name")
                 self._consume(TokenType.RPAREN, "Expected ')' after parameters")
                 self._consume(TokenType.COLON, "Expected ':' after method signature")
-                self._consume(TokenType.NEWLINE, "Expected newline after ':'")
                 self._block()
                 methods.append(method_name)
                 continue
@@ -490,13 +549,19 @@ class Parser:
             self._advance()
             return Lambda([Param(name)], self._expression())
         if self._match(TokenType.LAMBDA):
-            params = self._parse_params()
+            params = self._parse_params(allow_annotations=False)
             self._consume(TokenType.COLON, "Expected ':' after lambda parameters")
             body = self._expression()
             return Lambda(params, body)
-        return self._or()
+        expr = self._or()
+        if self._match(TokenType.WALRUS):
+            if not isinstance(expr, Var):
+                token = self._previous()
+                raise NoxSyntaxError("Assignment expression requires a variable name", token.line, token.column)
+            expr = NamedExpr(expr.name, self._expression())
+        return expr
 
-    def _or(self) -> Expr:
+    def _or(self, allow_ternary: bool = True) -> Expr:
         self._skip_newlines()
         expr = self._and()
         while self._match(TokenType.OR):
@@ -504,7 +569,7 @@ class Parser:
             self._skip_newlines()
             right = self._and()
             expr = Binary(expr, op, right)
-        if self._match(TokenType.IF):
+        if allow_ternary and self._match(TokenType.IF):
             condition = self._or()
             self._consume(TokenType.ELSE, "Expected 'else' in ternary expression")
             expr = Ternary(condition, expr, self._or())
@@ -523,21 +588,64 @@ class Parser:
     def _equality(self) -> Expr:
         self._skip_newlines()
         expr = self._comparison()
-        while self._match(TokenType.EQEQ, TokenType.NEQ, TokenType.NULL_COALESCE):
-            op = self._previous().value
+        if self._match(TokenType.NULL_COALESCE):
             self._skip_newlines()
-            right = self._comparison()
-            expr = Binary(expr, op, right)
+            expr = Binary(expr, "??", self._comparison())
         return expr
 
     def _comparison(self) -> Expr:
         self._skip_newlines()
+        first = self._bit_or()
+        operands = [first]
+        operators: List[str] = []
+        while True:
+            if self._match(TokenType.LT, TokenType.LTE, TokenType.GT, TokenType.GTE,
+                           TokenType.IN, TokenType.IS, TokenType.EQEQ, TokenType.NEQ):
+                op = self._previous().value
+                if op == "is" and self._match(TokenType.NOT):
+                    op = "is not"
+            elif self._check(TokenType.NOT) and self._check_next(TokenType.IN):
+                self._advance()
+                self._advance()
+                op = "not in"
+            else:
+                break
+            self._skip_newlines()
+            operators.append(op)
+            operands.append(self._bit_or())
+        if not operators:
+            return first
+        if len(operators) == 1:
+            return Binary(operands[0], operators[0], operands[1])
+        return CompareChain(operands, operators)
+
+    def _bit_or(self) -> Expr:
+        expr = self._bit_xor()
+        while self._match(TokenType.PIPE):
+            self._skip_newlines()
+            expr = Binary(expr, "|", self._bit_xor())
+        return expr
+
+    def _bit_xor(self) -> Expr:
+        expr = self._bit_and()
+        while self._match(TokenType.CARET):
+            self._skip_newlines()
+            expr = Binary(expr, "^", self._bit_and())
+        return expr
+
+    def _bit_and(self) -> Expr:
+        expr = self._shift()
+        while self._match(TokenType.AMP):
+            self._skip_newlines()
+            expr = Binary(expr, "&", self._shift())
+        return expr
+
+    def _shift(self) -> Expr:
         expr = self._term()
-        while self._match(TokenType.LT, TokenType.LTE, TokenType.GT, TokenType.GTE, TokenType.IN):
+        while self._match(TokenType.LSHIFT, TokenType.RSHIFT):
             op = self._previous().value
             self._skip_newlines()
-            right = self._term()
-            expr = Binary(expr, op, right)
+            expr = Binary(expr, op, self._term())
         return expr
 
     def _term(self) -> Expr:
@@ -553,7 +661,7 @@ class Parser:
     def _factor(self) -> Expr:
         self._skip_newlines()
         expr = self._power()
-        while self._match(TokenType.STAR, TokenType.SLASH):
+        while self._match(TokenType.STAR, TokenType.SLASH, TokenType.FLOOR_DIV, TokenType.MODULO):
             op = self._previous().value
             self._skip_newlines()
             right = self._power()
@@ -592,7 +700,10 @@ class Parser:
                 parts.append(raw[cursor:])
             return self._postfix(FString(parts))
         if self._match(TokenType.NUMBER, TokenType.STRING):
-            expr: Expr = Literal(self._previous().value)
+            value = self._previous().value
+            while self._match(TokenType.STRING):
+                value += self._previous().value
+            expr: Expr = Literal(value)
             return self._postfix(expr)
         if self._match(TokenType.TRUE):
             return self._postfix(Literal(True))
@@ -600,6 +711,9 @@ class Parser:
             return self._postfix(Literal(False))
         if self._match(TokenType.NONE):
             return self._postfix(Literal(None))
+        if self._match(TokenType.ENUM):
+            expr = Var("enum")
+            return self._postfix(expr)
         if self._match(TokenType.IDENT):
             expr = Var(self._previous().value)
             return self._postfix(expr)
@@ -618,6 +732,12 @@ class Parser:
                 return self._postfix(TupleLiteral([]))
             expr = self._expression()
             self._skip_newlines()
+            if self._check(TokenType.FOR) or (self._check(TokenType.ASYNC) and self._check_next(TokenType.FOR)):
+                comp = self._parse_comprehension("generator", expr, None)
+                self._skip_newlines()
+                self._consume(TokenType.RPAREN, "Expected ')' after generator expression")
+                self.bracket_depth -= 1
+                return self._postfix(comp)
             if self._match(TokenType.COMMA):
                 items = [expr]
                 self._skip_newlines()
@@ -647,6 +767,12 @@ class Parser:
             self._skip_newlines()
             if self._match(TokenType.COLON):
                 value = self._expression()
+                if self._check(TokenType.FOR) or (self._check(TokenType.ASYNC) and self._check_next(TokenType.FOR)):
+                    comp = self._parse_comprehension("dict", value, first)
+                    self._skip_newlines()
+                    self._consume(TokenType.RBRACE, "Expected '}' after dict comprehension")
+                    self.bracket_depth -= 1
+                    return self._postfix(comp)
                 items = [(first, value)]
                 while self._match(TokenType.COMMA):
                     self._skip_newlines()
@@ -660,6 +786,12 @@ class Parser:
                 self._consume(TokenType.RBRACE, "Expected '}' after dict")
                 self.bracket_depth -= 1
                 return self._postfix(DictLiteral(items))
+            if self._check(TokenType.FOR) or (self._check(TokenType.ASYNC) and self._check_next(TokenType.FOR)):
+                comp = self._parse_comprehension("set", first, None)
+                self._skip_newlines()
+                self._consume(TokenType.RBRACE, "Expected '}' after set comprehension")
+                self.bracket_depth -= 1
+                return self._postfix(comp)
             items = [first]
             while self._match(TokenType.COMMA):
                 self._skip_newlines()
@@ -675,7 +807,14 @@ class Parser:
             items: List[Expr] = []
             self._skip_newlines()
             if not self._check(TokenType.RBRACKET):
-                items.append(self._expression())
+                first = self._expression()
+                if self._check(TokenType.FOR) or (self._check(TokenType.ASYNC) and self._check_next(TokenType.FOR)):
+                    comp = self._parse_comprehension("list", first, None)
+                    self._skip_newlines()
+                    self._consume(TokenType.RBRACKET, "Expected ']' after list comprehension")
+                    self.bracket_depth -= 1
+                    return self._postfix(comp)
+                items.append(first)
                 while self._match(TokenType.COMMA):
                     self._skip_newlines()
                     if self._check(TokenType.RBRACKET):
@@ -686,30 +825,57 @@ class Parser:
             self.bracket_depth -= 1
             return self._postfix(ListLiteral(items))
         token = self._peek()
-        raise NoxSyntaxError(f"Unexpected token {token.type}", token.line, token.column)
+        raise NoxSyntaxError("Invalid syntax", token.line, token.column)
 
-    def _parse_params(self) -> List[Param]:
+    def _parse_comprehension(self, kind: str, value: Expr, key: Optional[Expr]) -> Comprehension:
+        clauses: List[tuple[str, Expr, List[Expr], bool]] = []
+        while True:
+            is_async = self._match(TokenType.ASYNC)
+            self._consume(TokenType.FOR, "Expected 'for' in comprehension")
+            name = self._consume(TokenType.IDENT, "Expected comprehension variable").value
+            self._consume(TokenType.IN, "Expected 'in' in comprehension")
+            iterable = self._or(allow_ternary=False)
+            filters: List[Expr] = []
+            while self._match(TokenType.IF):
+                filters.append(self._expression())
+            clauses.append((name, iterable, filters, is_async))
+            if not self._check(TokenType.FOR) and not (self._check(TokenType.ASYNC) and self._check_next(TokenType.FOR)):
+                break
+        return Comprehension(kind, value, key, clauses)
+
+    def _parse_params(self, allow_annotations: bool = True) -> List[Param]:
         params: List[Param] = []
         if self._check(TokenType.RPAREN) or self._check(TokenType.COLON):
             return params
         vararg_seen = False
+        kwonly = False
         while True:
-            if self._match(TokenType.STAR):
+            if self._match(TokenType.POW):
+                name = self._consume(TokenType.IDENT, "Expected keyword argument name after '**'").value
+                params.append(Param(name=name, is_kwarg=True, is_kwonly=True))
+                kwonly = True
+            elif self._match(TokenType.STAR):
+                if self._check(TokenType.COMMA) or self._check(TokenType.RPAREN):
+                    kwonly = True
+                    if not self._match(TokenType.COMMA):
+                        break
+                    continue
                 if vararg_seen:
                     token = self._previous()
                     raise NoxSyntaxError("Only one vararg parameter is allowed", token.line, token.column)
                 name = self._consume(TokenType.IDENT, "Expected parameter name").value
                 params.append(Param(name=name, default=None, is_vararg=True))
                 vararg_seen = True
+                kwonly = True
             else:
                 name = self._consume(TokenType.IDENT, "Expected parameter name").value
                 annotation = None
-                if self._match(TokenType.COLON):
+                if allow_annotations and self._match(TokenType.COLON):
                     annotation = self._consume(TokenType.IDENT, "Expected parameter type name").value
                 default = None
                 if self._match(TokenType.EQ):
                     default = self._expression()
-                params.append(Param(name=name, default=default, is_vararg=False, annotation=annotation))
+                params.append(Param(name=name, default=default, is_vararg=False, annotation=annotation, is_kwonly=kwonly))
             if not self._match(TokenType.COMMA):
                 break
             if self._check(TokenType.RPAREN):
@@ -723,9 +889,15 @@ class Parser:
                 self.bracket_depth += 1
                 args: List[Expr] = []
                 keywords: List[tuple[str, Expr]] = []
+                star_args: List[Expr] = []
+                star_kwargs: List[Expr] = []
                 self._skip_newlines()
                 if not self._check(TokenType.RPAREN):
-                    if self._check(TokenType.IDENT) and self._check_next(TokenType.EQ):
+                    if self._match(TokenType.STAR):
+                        star_args.append(self._expression())
+                    elif self._match(TokenType.POW):
+                        star_kwargs.append(self._expression())
+                    elif self._check(TokenType.IDENT) and self._check_next(TokenType.EQ):
                         key = self._advance().value
                         self._advance()
                         keywords.append((key, self._expression()))
@@ -735,7 +907,11 @@ class Parser:
                         self._skip_newlines()
                         if self._check(TokenType.RPAREN):
                             break
-                        if self._check(TokenType.IDENT) and self._check_next(TokenType.EQ):
+                        if self._match(TokenType.STAR):
+                            star_args.append(self._expression())
+                        elif self._match(TokenType.POW):
+                            star_kwargs.append(self._expression())
+                        elif self._check(TokenType.IDENT) and self._check_next(TokenType.EQ):
                             key = self._advance().value
                             self._advance()
                             keywords.append((key, self._expression()))
@@ -744,7 +920,7 @@ class Parser:
                 self._skip_newlines()
                 self._consume(TokenType.RPAREN, "Expected ')' after arguments")
                 self.bracket_depth -= 1
-                expr = self._with_expr_loc(Call(expr, args, keywords), token)
+                expr = self._with_expr_loc(Call(expr, args, keywords, star_args, star_kwargs), token)
                 continue
             if self._match(TokenType.LBRACKET):
                 token = self._previous()
@@ -834,6 +1010,16 @@ class Parser:
 
     def _module_path(self, message: str) -> List[str]:
         token = self._peek()
+        if token.type == TokenType.DOT:
+            dots = 0
+            while self._match(TokenType.DOT):
+                dots += 1
+            parts = ["." * dots]
+            if self._check(TokenType.IDENT):
+                parts.append(self._advance().value)
+                while self._match(TokenType.DOT):
+                    parts.append(self._consume(TokenType.IDENT, "Expected identifier after '.'").value)
+            return parts
         if token.type in {TokenType.IDENT, TokenType.ASYNC}:
             parts = [self._advance().value]
         else:

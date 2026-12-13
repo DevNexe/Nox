@@ -5,6 +5,8 @@ from pathlib import Path
 
 from .ast_nodes import (
     Assign,
+    AssignUnpack,
+    CompoundAssign,
     AssignAttr,
     AssignIndex,
     Await,
@@ -45,6 +47,13 @@ from .ast_nodes import (
     Var,
     While,
     With,
+    NamedExpr,
+    CompareChain,
+    Comprehension,
+    Starred,
+    ScopeDecl,
+    Raise,
+    YieldStmt,
 )
 from .lexer import Lexer
 from .parser import Parser
@@ -91,6 +100,13 @@ class NoxFormatter:
 
         if isinstance(stmt, Assign):
             return [f"{pref}{stmt.name} = {self._expr(stmt.value)}"]
+        if isinstance(stmt, AssignUnpack):
+            targets = list(stmt.names)
+            if stmt.star_name is not None:
+                targets.insert(stmt.star_index or 0, "*" + stmt.star_name)
+            return [f"{pref}{', '.join(targets)} = {self._expr(stmt.value)}"]
+        if isinstance(stmt, CompoundAssign):
+            return [f"{pref}{stmt.name} {stmt.op}= {self._expr(stmt.value)}"]
         if isinstance(stmt, AssignIndex):
             return [f"{pref}{self._expr(stmt.target)}[{self._expr(stmt.index)}] = {self._expr(stmt.value)}"]
         if isinstance(stmt, AssignAttr):
@@ -116,16 +132,19 @@ class NoxFormatter:
                 return [f"{pref}connect {module} as {stmt.alias}"]
             return [f"{pref}connect {module}"]
         if isinstance(stmt, ImportFrom):
-            module = ".".join(stmt.module)
+            module = "".join(stmt.module) if stmt.module and stmt.module[0].startswith(".") else ".".join(stmt.module)
             names = []
             for name, alias in stmt.names:
                 if alias:
                     names.append(f"{name} as {alias}")
                 else:
                     names.append(name)
-            return [f"{pref}from {module} connect {', '.join(names)}"]
+            return [f"{pref}from {module} import {', '.join(names)}"]
         if isinstance(stmt, With):
-            lines = [f"{pref}with {self._expr(stmt.expr)} as {stmt.name}:"]
+            items = stmt.items or [(stmt.expr, stmt.name)]
+            contents = ", ".join(f"{self._expr(expr)} as {name}" for expr, name in items)
+            head = "async with" if stmt.is_async else "with"
+            lines = [f"{pref}{head} {contents}:"]
             lines.extend(self._block(stmt.body, level + 1))
             return lines
         if isinstance(stmt, StructDef):
@@ -147,8 +166,9 @@ class NoxFormatter:
             return lines
         if isinstance(stmt, ClassDef):
             header = f"class {stmt.name}"
-            if stmt.parent:
-                header += f"({stmt.parent})"
+            parents = stmt.parents or ([stmt.parent] if stmt.parent else [])
+            if parents:
+                header += f"({', '.join(parents)})"
             header += ":"
             lines = [pref + header]
             if stmt.traits:
@@ -167,7 +187,7 @@ class NoxFormatter:
             for dec in stmt.decorators or []:
                 lines.append(f"{pref}@{self._expr(dec)}")
             async_head = "async " if stmt.is_async else ""
-            params = ", ".join(self._param(p) for p in stmt.params)
+            params = self._params(stmt.params)
             lines.append(f"{pref}{async_head}define {stmt.name}({params}):")
             lines.extend(self._block(stmt.body, level + 1))
             return lines
@@ -190,9 +210,16 @@ class NoxFormatter:
             lines.extend(self._block(stmt.body, level + 1))
             return lines
         if isinstance(stmt, For):
-            lines = [f"{pref}for {stmt.name} in {self._expr(stmt.iterable)}:"]
+            target = ", ".join(stmt.names or [stmt.name])
+            lines = [f"{pref}for {target} in {self._expr(stmt.iterable)}:"]
             lines.extend(self._block(stmt.body, level + 1))
             return lines
+        if isinstance(stmt, ScopeDecl):
+            return [f"{pref}{stmt.kind} {', '.join(stmt.names)}"]
+        if isinstance(stmt, Raise):
+            return [f"{pref}raise" if stmt.value is None else f"{pref}raise {self._expr(stmt.value)}"]
+        if isinstance(stmt, YieldStmt):
+            return [f"{pref}yield" if stmt.value is None else f"{pref}yield {self._expr(stmt.value)}"]
         if isinstance(stmt, Match):
             lines = [f"{pref}match {self._expr(stmt.value)}:"]
             for patterns, body in stmt.cases:
@@ -206,9 +233,14 @@ class NoxFormatter:
         if isinstance(stmt, Try):
             lines = [f"{pref}try:"]
             lines.extend(self._block(stmt.try_body, level + 1))
-            if stmt.except_body is not None:
-                lines.append(f"{pref}except:")
-                lines.extend(self._block(stmt.except_body, level + 1))
+            for error_type, error_name, body in stmt.except_body or []:
+                head = "except"
+                if error_type is not None:
+                    head += " " + self._expr(error_type)
+                if error_name:
+                    head += " as " + error_name
+                lines.append(f"{pref}{head}:")
+                lines.extend(self._block(body, level + 1))
             if stmt.finally_body is not None:
                 lines.append(f"{pref}finally:")
                 lines.extend(self._block(stmt.finally_body, level + 1))
@@ -230,18 +262,46 @@ class NoxFormatter:
         return lines
 
     def _param(self, p: Param) -> str:
-        head = f"*{p.name}" if p.is_vararg else p.name
+        head = f"**{p.name}" if p.is_kwarg else f"*{p.name}" if p.is_vararg else p.name
         if p.default is not None:
             return f"{head} = {self._expr(p.default)}"
         return head
+
+    def _params(self, params: list[Param]) -> str:
+        parts: list[str] = []
+        has_vararg = any(param.is_vararg for param in params)
+        marker_added = False
+        for param in params:
+            if param.is_kwonly and not has_vararg and not marker_added:
+                parts.append("*")
+                marker_added = True
+            parts.append(self._param(param))
+        return ", ".join(parts)
 
     def _expr(self, expr: Expr, min_prec: int = 0) -> str:
         if isinstance(expr, Literal):
             return self._literal(expr.value)
         if isinstance(expr, Var):
             return expr.name
+        if isinstance(expr, NamedExpr):
+            return f"({expr.name} := {self._expr(expr.value)})"
+        if isinstance(expr, CompareChain):
+            parts = [self._expr(expr.operands[0])]
+            for op, value in zip(expr.operators, expr.operands[1:]):
+                parts.extend((op, self._expr(value)))
+            return " ".join(parts)
+        if isinstance(expr, Comprehension):
+            head = f"{self._expr(expr.key)}: {self._expr(expr.value)}" if expr.kind == "dict" else self._expr(expr.value)
+            clauses = "".join(
+                f" {'async ' if is_async else ''}for {name} in {self._expr(iterable)}"
+                + "".join(f" if {self._expr(condition)}" for condition in filters)
+                for name, iterable, filters, is_async in expr.clauses
+            )
+            delimiters = {"list": ("[", "]"), "set": ("{", "}"), "dict": ("{", "}"), "generator": ("(", ")")}
+            left, right = delimiters[expr.kind]
+            return f"{left}{head}{clauses}{right}"
         if isinstance(expr, Lambda):
-            params = ", ".join(self._param(p) for p in expr.params)
+            params = self._params(expr.params)
             return f"lambda {params}: {self._expr(expr.body)}"
         if isinstance(expr, Await):
             body = self._expr(expr.expr, 7)
@@ -268,7 +328,11 @@ class NoxFormatter:
             return out
         if isinstance(expr, Call):
             callee = self._expr(expr.callee, 8)
-            args = ", ".join(self._expr(a) for a in expr.args)
+            parts = [self._expr(a) for a in expr.args]
+            parts.extend(f"*{self._expr(a)}" for a in expr.star_args or [])
+            parts.extend(f"**{self._expr(a)}" for a in expr.star_kwargs or [])
+            parts.extend(f"{name}={self._expr(value)}" for name, value in (expr.keywords or []))
+            args = ", ".join(parts)
             return f"{callee}({args})"
         if isinstance(expr, GetAttr):
             return f"{self._expr(expr.target, 8)}.{expr.name}"
@@ -283,6 +347,8 @@ class NoxFormatter:
             return f"{self._expr(expr.target, 8)}[{start}:{stop}:{step}]"
         if isinstance(expr, ListLiteral):
             return f"[{', '.join(self._expr(i) for i in expr.items)}]"
+        if isinstance(expr, Starred):
+            return f"{'**' if expr.is_keyword else '*'}{self._expr(expr.expr)}"
         if isinstance(expr, SetLiteral):
             return f"{{{', '.join(self._expr(i) for i in expr.items)}}}"
         if isinstance(expr, DictLiteral):
@@ -306,12 +372,18 @@ class NoxFormatter:
             return 2
         if op in {"==", "!="}:
             return 3
-        if op in {"<", "<=", ">", ">="}:
+        if op in {"<", "<=", ">", ">=", "in", "not in", "is", "is not"}:
             return 4
         if op in {"+", "-"}:
             return 5
-        if op in {"*", "/"}:
+        if op in {"|", "^", "&"}:
+            return 3
+        if op in {"<<", ">>"}:
+            return 5
+        if op in {"*", "/", "//", "%"}:
             return 6
+        if op == "**":
+            return 7
         return 0
 
     def _literal(self, value: object) -> str:

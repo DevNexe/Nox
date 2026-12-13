@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from types import SimpleNamespace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Callable
@@ -12,9 +12,27 @@ import sys
 import urllib.parse
 import json
 import ssl as _ssl
+import logging
 _ssl_ctx = _ssl.create_default_context()
 _ssl_ctx.check_hostname = False
 _ssl_ctx.verify_mode = _ssl.CERT_NONE
+
+
+def _walk_stmt(node: Any):
+    yield node
+    if is_dataclass(node):
+        for field_info in fields(node):
+            value = getattr(node, field_info.name)
+            if isinstance(value, list):
+                for child in value:
+                    if is_dataclass(child):
+                        yield from _walk_stmt(child)
+                    elif isinstance(child, tuple):
+                        for part in child:
+                            if is_dataclass(part):
+                                yield from _walk_stmt(part)
+            elif is_dataclass(value):
+                yield from _walk_stmt(value)
 
 from .ast_nodes import (
     Assign,
@@ -67,6 +85,13 @@ from .ast_nodes import (
     StructInit,
     ExprStmt,
     Ternary,
+    NamedExpr,
+    CompareChain,
+    Starred,
+    ScopeDecl,
+    Raise,
+    YieldStmt,
+    Comprehension,
 )
 from .errors import (
     NoxRuntimeError,
@@ -79,7 +104,10 @@ from .errors import (
     StackFrame,
 )
 from .jit import jit, NUMBA_AVAILABLE
-from .bytecode import BytecodeCompiler, VirtualMachine
+from .bytecode import BytecodeCompiler, BytecodeFunction, UnsupportedBytecodeError, VirtualMachine
+from .debug import CORE_LEVEL
+
+_vm_logger = logging.getLogger("nox.vm")
 
 
 @jit
@@ -178,8 +206,22 @@ def _read_simple_config(path: Path) -> dict[str, str]:
 class Environment:
     values: Dict[str, Any]
     parent: Optional["Environment"] = None
+    global_names: set[str] = None
+    nonlocal_names: set[str] = None
 
     def get(self, name: str) -> Any:
+        if name in (self.global_names or set()):
+            root = self
+            while root.parent is not None:
+                root = root.parent
+            if name in root.values:
+                return root.values[name]
+        if name in (self.nonlocal_names or set()):
+            scope = self.parent
+            while scope is not None:
+                if name in scope.values:
+                    return scope.values[name]
+                scope = scope.parent
         if name in self.values:
             return self.values[name]
         if self.parent is not None:
@@ -187,6 +229,19 @@ class Environment:
         raise NameError(f"Undefined variable '{name}'")
 
     def set(self, name: str, value: Any) -> None:
+        if name in (self.global_names or set()):
+            root = self
+            while root.parent is not None:
+                root = root.parent
+            root.values[name] = value
+            return
+        if name in (self.nonlocal_names or set()):
+            scope = self.parent
+            while scope is not None:
+                if name in scope.values:
+                    scope.values[name] = value
+                    return
+                scope = scope.parent
         self.values[name] = value
 
 
@@ -200,12 +255,23 @@ class Function:
     file: Optional[str] = None
     line: Optional[int] = None
     column: Optional[int] = None
+    owner_class: Optional["Class"] = None
 
     def call(self, interpreter: "Interpreter", args: List[Any], kwargs: Dict[str, Any] | None = None) -> Any:
         local = Environment(values={}, parent=self.closure)
         bound = interpreter._bind_args(self.params, args, local, kwargs or {})
         for name, value in bound.items():
             local.set(name, value)
+        is_generator = any(isinstance(node, YieldStmt) for stmt in self.body for node in _walk_stmt(stmt))
+        if is_generator:
+            previous = interpreter._yield_collector
+            collector: List[Any] = []
+            interpreter._yield_collector = collector
+            try:
+                interpreter._exec_function_body(self.body, local)
+            finally:
+                interpreter._yield_collector = previous
+            return iter(collector)
         result = interpreter._exec_function_body(self.body, local)
         if self.is_async:
             return AsyncResult(result)
@@ -217,25 +283,27 @@ class Class:
     name: str
     methods: Dict[str, Function]
     parent: Optional["Class"] = None
+    parents: List["Class"] = None
     traits: List[str] = None
 
-    def call(self, interpreter: "Interpreter", args: List[Any]) -> Any:
+    def call(self, interpreter: "Interpreter", args: List[Any], kwargs: Dict[str, Any] | None = None) -> Any:
         instance = Instance(self)
-        init = self.methods.get("init")
-        if init is None and self.parent is not None:
-            init = self.parent.methods.get("init")
+        init = self.get_method("__init__") or self.get_method("init")
         if init is not None:
             bound = BoundMethod(init, instance)
-            bound.call(interpreter, args)
-        elif args:
+            bound.call(interpreter, args, kwargs)
+        elif args or kwargs:
             raise RuntimeError(f"Class '{self.name}' does not take arguments")
         return instance
 
     def get_method(self, name: str) -> Optional[Function]:
         if name in self.methods:
             return self.methods[name]
-        if self.parent is not None:
-            return self.parent.get_method(name)
+        parents = self.parents or ([self.parent] if self.parent is not None else [])
+        for parent in parents:
+            method = parent.get_method(name)
+            if method is not None:
+                return method
         return None
 
 
@@ -266,7 +334,20 @@ class BoundMethod:
     instance: Instance
 
     def call(self, interpreter: "Interpreter", args: List[Any], kwargs: Dict[str, Any] | None = None) -> Any:
-        return self.function.call(interpreter, [self.instance] + args, kwargs)
+        return interpreter._call_function(self.function, [self.instance] + args, self.function, kwargs,
+                                          method_owner=self.function.owner_class)
+
+
+@dataclass
+class ParentProxy:
+    instance: Instance
+    parent: Class
+
+    def get(self, name: str) -> Any:
+        method = self.parent.get_method(name)
+        if method is None:
+            raise RuntimeError(f"Parent has no method '{name}'")
+        return BoundMethod(method, self.instance)
 
 
 @dataclass
@@ -433,7 +514,32 @@ class Interpreter:
         self.builtins = {
             "input": lambda prompt="": input(prompt),
             "argv": self.argv,
-            "len": lambda x: len(x),
+            "len": self._builtin_len,
+            "length": self._builtin_len,
+            "type": type,
+            "istype": lambda value, cls: isinstance(value, cls),
+            "sort": lambda values, **kwargs: sorted(values, **kwargs),
+            "sum": sum,
+            "enum": lambda values: list(enumerate(values)),
+            "min": min,
+            "max": max,
+            "round": round,
+            "int": int,
+            "float": float,
+            "str": self._builtin_str,
+            "bool": bool,
+            "list": list,
+            "dict": dict,
+            "set": set,
+            "tuple": tuple,
+            "Exception": Exception,
+            "ValueError": ValueError,
+            "TypeError": TypeError,
+            "RuntimeError": RuntimeError,
+            "IndexError": IndexError,
+            "KeyError": KeyError,
+            "ZeroDivisionError": ZeroDivisionError,
+            "FileNotFoundError": FileNotFoundError,
             "range": self._builtin_range,
             "any": lambda values: any(values),
             "all": lambda values: all(values),
@@ -450,8 +556,11 @@ class Interpreter:
         self.env = Environment(values=dict(self.builtins))
         self.constants: set[str] = set()
         self.call_stack: List[StackFrame] = []
+        self._active_method_classes: List[Optional[Class]] = []
         self.module_line: Optional[int] = None
         self.module_column: Optional[int] = None
+        self._yield_collector: Optional[List[Any]] = None
+        self._active_exceptions: List[BaseException] = []
         self.traits: Dict[str, Trait] = {}
         self.stdlib_modules: Dict[str, Module] = {}
         self._install_stdlib()
@@ -470,9 +579,12 @@ class Interpreter:
         def _allowed_expr(expr: Any) -> bool:
             if isinstance(expr, expr_supported):
                 if isinstance(expr, Binary):
-                    return _allowed_expr(expr.left) and _allowed_expr(expr.right)
+                    return (expr.op in {"+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "??", "in"}
+                            and _allowed_expr(expr.left) and _allowed_expr(expr.right))
                 if isinstance(expr, Call):
                     return (not expr.keywords
+                            and not expr.star_args
+                            and not expr.star_kwargs
                             and _allowed_expr(expr.callee)
                             and all(_allowed_expr(arg) for arg in expr.args))
                 if isinstance(expr, ListLiteral):
@@ -486,7 +598,17 @@ class Interpreter:
                 if isinstance(expr, GetAttr):
                     return _allowed_expr(expr.target)
                 if isinstance(expr, Lambda):
-                    return all(_allowed_stmt(child) for child in [Return(expr.body)])
+                    return (
+                        all(
+                            param.default is None
+                            and param.annotation is None
+                            and not param.is_vararg
+                            and not param.is_kwarg
+                            and not param.is_kwonly
+                            for param in expr.params
+                        )
+                        and all(_allowed_stmt(child) for child in [Return(expr.body)])
+                    )
                 return True
             return False
 
@@ -496,7 +618,7 @@ class Interpreter:
             if isinstance(stmt, Assign):
                 return _allowed_expr(stmt.value)
             if isinstance(stmt, CompoundAssign):
-                return _allowed_expr(stmt.value)
+                return stmt.op in {"+", "-", "*", "/"} and _allowed_expr(stmt.value)
             if isinstance(stmt, ConstDef):
                 return _allowed_expr(stmt.value)
             if isinstance(stmt, Print):
@@ -507,7 +629,19 @@ class Interpreter:
             if isinstance(stmt, Return):
                 return stmt.value is None or _allowed_expr(stmt.value)
             if isinstance(stmt, Define):
-                return all(_allowed_stmt(child) for child in stmt.body)
+                return (
+                    not stmt.is_async
+                    and not stmt.decorators
+                    and all(
+                        param.default is None
+                        and param.annotation is None
+                        and not param.is_vararg
+                        and not param.is_kwarg
+                        and not param.is_kwonly
+                        for param in stmt.params
+                    )
+                    and all(_allowed_stmt(child) for child in stmt.body)
+                )
             if isinstance(stmt, If):
                 return (_allowed_expr(stmt.condition)
                         and all(_allowed_stmt(child) for child in stmt.then_body)
@@ -523,7 +657,8 @@ class Interpreter:
                         and _allowed_expr(stmt.count)
                         and all(_allowed_stmt(child) for child in stmt.body))
             if isinstance(stmt, For):
-                return (stmt.else_body is None
+                return (len(stmt.names or [stmt.name]) == 1
+                        and stmt.else_body is None
                         and _allowed_expr(stmt.iterable)
                         and all(_allowed_stmt(child) for child in stmt.body))
             return False
@@ -531,16 +666,52 @@ class Interpreter:
         return all(_allowed_stmt(stmt) for stmt in program.statements)
 
     def run(self, program: Program) -> None:
-        if self._can_use_bytecode(program):
-            code = BytecodeCompiler().compile(program)
-            vm = VirtualMachine(globals_map=self.env.values)
-            result = vm.run(code)
-            self.env.values.update(vm.globals)
-            if result is not None:
-                return result
-            return None
+        _vm_logger.log(
+            CORE_LEVEL,
+            "dispatch file=%s statements=%d bytecode_enabled=%s",
+            self.current_file or "<module>",
+            len(program.statements),
+            self.use_bytecode,
+        )
+        if self.use_bytecode:
+            try:
+                code = BytecodeCompiler().compile(program)
+                _vm_logger.log(
+                    CORE_LEVEL,
+                    "compiled file=%s instructions=%d constants=%d functions=%d",
+                    self.current_file or "<module>",
+                    len(code.instructions),
+                    len(code.consts),
+                    len(code.functions),
+                )
+            except Exception as exc:
+                _vm_logger.log(
+                    CORE_LEVEL,
+                    "VM cannot compile this action (%s); falling back to AST",
+                    exc,
+                )
+            else:
+                vm = VirtualMachine(
+                    globals_map=self.env.values,
+                    call_handler=self._invoke_callable,
+                    attribute_handler=self._get_vm_attribute,
+                )
+                try:
+                    result = vm.run(code)
+                except UnsupportedBytecodeError as exc:
+                    _vm_logger.log(
+                        CORE_LEVEL,
+                        "VM cannot execute this action (%s); falling back to AST",
+                        exc,
+                    )
+                else:
+                    self.env.values.update(vm.globals)
+                    if result is not None:
+                        return result
+                    return None
 
         for stmt in program.statements:
+            _vm_logger.log(CORE_LEVEL, "engine=ast file=%s", self.current_file or "<module>")
             self._exec_with_loc(stmt)
 
     def run_repl(self, program: Program) -> Any:
@@ -591,15 +762,51 @@ class Interpreter:
             self.env.set(stmt.name, self._eval(stmt.value))
             self.constants.add(stmt.name)
             return
+        if isinstance(stmt, ScopeDecl):
+            if stmt.kind == "global":
+                if self.env.global_names is None:
+                    self.env.global_names = set()
+                self.env.global_names.update(stmt.names)
+            else:
+                if self.env.nonlocal_names is None:
+                    self.env.nonlocal_names = set()
+                self.env.nonlocal_names.update(stmt.names)
+            return
+        if isinstance(stmt, Raise):
+            if stmt.value is None:
+                if not self._active_exceptions:
+                    raise RuntimeError("No active exception to reraise")
+                raise self._active_exceptions[-1]
+            error = self._eval(stmt.value)
+            if isinstance(error, BaseException):
+                raise error
+            raise TypeError("raise expects an exception")
+        if isinstance(stmt, YieldStmt):
+            if self._yield_collector is None:
+                raise RuntimeError("yield can only be used inside a function")
+            self._yield_collector.append(self._eval(stmt.value) if stmt.value is not None else None)
+            return
         if isinstance(stmt, AssignUnpack):
             values = self._eval(stmt.value)
             if isinstance(values, (str, bytes)) or not hasattr(values, "__iter__"):
                 raise RuntimeError("Cannot unpack this value")
             unpacked = list(values)
-            if len(unpacked) != len(stmt.names):
-                raise RuntimeError(f"Expected {len(stmt.names)} values, got {len(unpacked)}")
-            for name, value in zip(stmt.names, unpacked):
-                self.env.set(name, value)
+            if stmt.star_name is None:
+                if len(unpacked) != len(stmt.names):
+                    raise RuntimeError(f"Expected {len(stmt.names)} values, got {len(unpacked)}")
+                for name, value in zip(stmt.names, unpacked):
+                    self.env.set(name, value)
+            else:
+                before = stmt.star_index or 0
+                after = len(stmt.names) - before
+                if len(unpacked) < before + after:
+                    raise RuntimeError(f"Expected at least {before + after} values, got {len(unpacked)}")
+                for index, name in enumerate(stmt.names[:before]):
+                    self.env.set(name, unpacked[index])
+                end = len(unpacked) - after if after else len(unpacked)
+                self.env.set(stmt.star_name, unpacked[before:end])
+                for index, name in enumerate(stmt.names[before:]):
+                    self.env.set(name, unpacked[end + index])
             return
         if isinstance(stmt, Assert):
             if not self._truthy(self._eval(stmt.condition)):
@@ -634,7 +841,7 @@ class Interpreter:
             return
         if isinstance(stmt, Print):
             values = [self._eval(expr) for expr in stmt.values]
-            print(*values)
+            print(*(self._builtin_str(value) for value in values))
             return
         if isinstance(stmt, ExprStmt):
             self._eval(stmt.expr)
@@ -655,16 +862,30 @@ class Interpreter:
             self.env.set(stmt.name, StructType(stmt.name, stmt.fields))
             return
         if isinstance(stmt, With):
-            resource = self._eval(stmt.expr)
-            if hasattr(resource, "close") and callable(getattr(resource, "close")):
-                try:
-                    self.env.set(stmt.name, resource)
-                    self._exec_block(stmt.body)
-                finally:
-                    resource.close()
-            else:
-                self.env.set(stmt.name, resource)
+            items = stmt.items or [(stmt.expr, stmt.name)]
+            acquired: List[tuple[Any, Any, bool]] = []
+            try:
+                for item_expr, item_name in items:
+                    resource = self._eval(item_expr)
+                    enter_name = "__aenter__" if stmt.is_async else "__enter__"
+                    enter = self._get_optional_method(resource, enter_name)
+                    if enter is not None:
+                        value = self._call_context_method(enter)
+                        if isinstance(value, AsyncResult):
+                            value = value.value
+                    else:
+                        value = resource
+                    self.env.set(item_name, value)
+                    acquired.append((resource, enter, stmt.is_async))
                 self._exec_block(stmt.body)
+            finally:
+                for resource, enter, is_async in reversed(acquired):
+                    exit_name = "__aexit__" if is_async else "__exit__"
+                    exit_method = self._get_optional_method(resource, exit_name)
+                    if exit_method is not None:
+                        self._call_context_method(exit_method, (None, None, None))
+                    elif enter is None and hasattr(resource, "close"):
+                        resource.close()
             return
         if isinstance(stmt, TraitDef):
             self.traits[stmt.name] = Trait(stmt.name, stmt.methods)
@@ -677,10 +898,14 @@ class Interpreter:
                 fn.line = getattr(method, "line", None)
                 fn.column = getattr(method, "column", None)
                 methods[method.name] = fn
-            parent = self.env.get(stmt.parent) if stmt.parent else None
-            if parent is not None and not isinstance(parent, Class):
-                raise RuntimeError("Parent must be a class")
-            klass = Class(stmt.name, methods, parent=parent, traits=stmt.traits or [])
+            parent_names = stmt.parents or ([stmt.parent] if stmt.parent else [])
+            parents = [self.env.get(name) for name in parent_names]
+            if any(not isinstance(item, Class) for item in parents):
+                raise RuntimeError("Parents must be classes")
+            parent = parents[0] if parents else None
+            klass = Class(stmt.name, methods, parent=parent, parents=parents, traits=stmt.traits or [])
+            for fn in methods.values():
+                fn.owner_class = klass
             self._validate_traits(klass)
             self.env.set(stmt.name, klass)
             return
@@ -690,9 +915,21 @@ class Interpreter:
             self.env.set(name, module)
             return
         if isinstance(stmt, ImportFrom):
-            module = self._load_module(stmt.module)
+            try:
+                module = self._load_module(stmt.module)
+            except FileNotFoundError:
+                if not (stmt.module and stmt.module[0].startswith(".")):
+                    raise
+                module = Module(".".join(stmt.module), {})
             for name, alias in stmt.names:
-                value = module.get(name)
+                value = None
+                if stmt.module and stmt.module[0].startswith("."):
+                    try:
+                        value = self._load_module(stmt.module + [name])
+                    except FileNotFoundError:
+                        value = module.get(name)
+                else:
+                    value = module.get(name)
                 self.env.set(alias if alias is not None else name, value)
             return
         if isinstance(stmt, Return):
@@ -748,7 +985,15 @@ class Interpreter:
             iterable = self._eval(stmt.iterable)
             completed = True
             for item in iterable:
-                self.env.set(stmt.name, item)
+                names = stmt.names or [stmt.name]
+                if len(names) == 1:
+                    self.env.set(names[0], item)
+                else:
+                    unpacked = list(item)
+                    if len(unpacked) != len(names):
+                        raise RuntimeError(f"Expected {len(names)} loop values, got {len(unpacked)}")
+                    for name, value in zip(names, unpacked):
+                        self.env.set(name, value)
                 try:
                     self._exec_block(stmt.body)
                 except ContinueSignal:
@@ -775,9 +1020,27 @@ class Interpreter:
             except (ReturnSignal, BreakSignal, ContinueSignal) as ex:
                 signal = ex
             except Exception as ex:
-                if stmt.except_body is not None:
-                    self._exec_block(stmt.except_body)
-                else:
+                handled = False
+                for error_type_expr, error_name, body in stmt.except_body or []:
+                    if error_type_expr is None:
+                        matches = True
+                    else:
+                        error_type = self._eval(error_type_expr)
+                        original = getattr(ex, "original_exception", ex)
+                        matches = (isinstance(original, error_type) or
+                                   getattr(ex, "display_name", None) == getattr(error_type, "__name__", None)) \
+                            if isinstance(error_type, type) else False
+                    if matches:
+                        if error_name:
+                            self.env.set(error_name, getattr(ex, "original_exception", ex))
+                        self._active_exceptions.append(ex)
+                        try:
+                            self._exec_block(body)
+                        finally:
+                            self._active_exceptions.pop()
+                        handled = True
+                        break
+                if not handled:
                     raise
             finally:
                 if stmt.finally_body is not None:
@@ -806,6 +1069,14 @@ class Interpreter:
     def _exec_with_loc(self, stmt: Stmt) -> None:
         line = getattr(stmt, "line", None)
         column = getattr(stmt, "column", None)
+        _vm_logger.log(
+            CORE_LEVEL,
+            "AST file=%s line=%s column=%s statement=%s",
+            self.current_file or "<module>",
+            line,
+            column,
+            type(stmt).__name__,
+        )
         if self.call_stack:
             frame = self.call_stack[-1]
             frame.line = line
@@ -843,23 +1114,52 @@ class Interpreter:
             raise NoxImportError(str(exc), line, column, stack=stack) from None
         except Exception as exc:
             stack = self._build_stack(line, column)
-            raise NoxRuntimeError(str(exc), line, column, stack=stack) from None
+            wrapped = NoxRuntimeError(str(exc), line, column, stack=stack)
+            wrapped.original_exception = exc
+            raise wrapped from None
 
     def _eval(self, expr: Expr) -> Any:
+        _vm_logger.log(
+            CORE_LEVEL,
+            "AST file=%s line=%s column=%s expression=%s",
+            self.current_file or "<module>",
+            getattr(expr, "line", None),
+            getattr(expr, "column", None),
+            type(expr).__name__,
+        )
         if isinstance(expr, Literal):
             return expr.value
         if isinstance(expr, Var):
             return self.env.get(expr.name)
+        if isinstance(expr, NamedExpr):
+            value = self._eval(expr.value)
+            self.env.set(expr.name, value)
+            return value
+        if isinstance(expr, CompareChain):
+            left = self._eval(expr.operands[0])
+            for op, operand in zip(expr.operators, expr.operands[1:]):
+                right = self._eval(operand)
+                if not self._apply_binary(left, op, right):
+                    return False
+                left = right
+            return True
         if isinstance(expr, Call):
+            if isinstance(expr.callee, Var) and expr.callee.name == "parent":
+                return self._eval_parent_call(expr)
             callee = self._eval(expr.callee)
             args = [self._eval(arg) for arg in expr.args]
+            for spread in expr.star_args or []:
+                args.extend(self._eval(spread))
             kwargs = {name: self._eval(value) for name, value in (expr.keywords or [])}
+            for spread in expr.star_kwargs or []:
+                kwargs.update(self._eval(spread))
             if isinstance(callee, Function):
                 return self._call_function(callee, args, expr, kwargs)
             if isinstance(callee, BoundMethod):
-                return self._call_function(callee.function, [callee.instance] + args, expr, kwargs)
+                return self._call_function(callee.function, [callee.instance] + args, expr, kwargs,
+                                           method_owner=callee.function.owner_class)
             if isinstance(callee, Class):
-                return self._call_class(callee, args, expr)
+                return self._call_class(callee, args, expr, kwargs)
             if isinstance(callee, StructType):
                 return callee.call(self, args)
             if callable(callee):
@@ -872,7 +1172,7 @@ class Interpreter:
             func = Function("<lambda>", expr.params, [body_stmt], self.env, is_async=False)
             return func
         if isinstance(expr, FString):
-            return "".join(part if isinstance(part, str) else str(self._eval(part)) for part in expr.parts)
+            return "".join(part if isinstance(part, str) else self._builtin_str(self._eval(part)) for part in expr.parts)
         if isinstance(expr, Await):
             value = self._eval(expr.expr)
             if isinstance(value, Task):
@@ -882,6 +1182,8 @@ class Interpreter:
             return value
         if isinstance(expr, ListLiteral):
             return [self._eval(item) for item in expr.items]
+        if isinstance(expr, Comprehension):
+            return self._eval_comprehension(expr)
         if isinstance(expr, DictLiteral):
             return {self._eval(k): self._eval(v) for k, v in expr.items}
         if isinstance(expr, SetLiteral):
@@ -917,15 +1219,21 @@ class Interpreter:
             raise RuntimeError(f"Unknown unary operator {expr.op}")
         if isinstance(expr, Binary):
             left = self._eval(expr.left)
-            right = self._eval(expr.right)
             if expr.op == "and":
-                return self._truthy(left) and self._truthy(right)
+                if not self._truthy(left):
+                    return False
+                return self._truthy(self._eval(expr.right))
             if expr.op == "or":
-                return self._truthy(left) or self._truthy(right)
+                if self._truthy(left):
+                    return True
+                return self._truthy(self._eval(expr.right))
+            right = self._eval(expr.right)
             if expr.op == "??":
                 return right if left is None else left
             if expr.op == "in":
                 return left in right
+            if expr.op == "not in":
+                return left not in right
             return self._apply_binary(left, expr.op, right)
         if isinstance(expr, Ternary):
             return self._eval(expr.then_expr) if self._truthy(self._eval(expr.condition)) else self._eval(expr.else_expr)
@@ -942,6 +1250,8 @@ class Interpreter:
                     return string_methods[expr.name]
             if isinstance(target, Instance):
                 return target.get(expr.name)
+            if isinstance(target, ParentProxy):
+                return target.get(expr.name)
             if isinstance(target, StructInstance):
                 return target.get(expr.name)
             if isinstance(target, Module):
@@ -955,6 +1265,12 @@ class Interpreter:
         return bool(value)
 
     def _apply_binary(self, left: Any, op: str, right: Any) -> Any:
+        magic = {"+": "__add__", "-": "__sub__", "*": "__mul__", "/": "__truediv__",
+                 "//": "__floordiv__", "%": "__mod__", "**": "__pow__"}.get(op)
+        if magic and isinstance(left, Instance):
+            method = left.klass.get_method(magic)
+            if method is not None:
+                return self._call_function(method, [left, right], method, method_owner=method.owner_class)
         if op == "+":
             return left + right
         if op == "-":
@@ -963,6 +1279,10 @@ class Interpreter:
             return left * right
         if op == "/":
             return left / right
+        if op == "//":
+            return left // right
+        if op == "%":
+            return left % right
         if op == "**":
             return left ** right
         if op == "==":
@@ -977,7 +1297,114 @@ class Interpreter:
             return left > right
         if op == ">=":
             return left >= right
+        if op == "in":
+            return left in right
+        if op == "&":
+            return left & right
+        if op == "|":
+            return left | right
+        if op == "^":
+            return left ^ right
+        if op == "<<":
+            return left << right
+        if op == ">>":
+            return left >> right
+        if op == "is":
+            return left is right
+        if op == "is not":
+            return left is not right
+        if op == "not in":
+            return left not in right
         raise RuntimeError(f"Unknown binary operator {op}")
+
+    def _eval_parent_call(self, expr: Call) -> Any:
+        try:
+            instance = self.env.get("self")
+        except NameError:
+            raise RuntimeError("parent() can only be used inside an instance method")
+        if not isinstance(instance, Instance):
+            raise RuntimeError("parent() can only be used inside an instance method")
+        owner = self._active_method_classes[-1] if self._active_method_classes else instance.klass
+        parents = owner.parents or ([owner.parent] if owner.parent else [])
+        if not parents:
+            raise RuntimeError("Class has no parent")
+        parent = parents[0]
+        if not expr.args and not expr.keywords and not expr.star_args:
+            return ParentProxy(instance, parent)
+        if len(expr.args) == 1 and isinstance(expr.args[0], Call) and isinstance(expr.args[0].callee, Var):
+            call = expr.args[0]
+            method = parent.get_method(call.callee.name)
+            if method is None:
+                raise RuntimeError(f"Parent has no method '{call.callee.name}'")
+            return self._call_function(method, [instance] + [self._eval(arg) for arg in call.args], call,
+                                       {key: self._eval(value) for key, value in (call.keywords or [])},
+                                       method_owner=method.owner_class)
+        raise RuntimeError("Use parent().method() or parent(method(...))")
+
+    def _builtin_len(self, value: Any) -> int:
+        if isinstance(value, Instance):
+            method = value.klass.get_method("__len__")
+            if method is not None:
+                return self._call_function(method, [value], method, method_owner=method.owner_class)
+        return len(value)
+
+    def _builtin_str(self, value: Any) -> str:
+        if isinstance(value, Instance):
+            method = value.klass.get_method("__str__")
+            if method is not None:
+                return str(self._call_function(method, [value], method, method_owner=method.owner_class))
+        return str(value)
+
+    def _eval_comprehension(self, expr: Comprehension) -> Any:
+        results: List[Any] = []
+        saved: dict[str, tuple[bool, Any]] = {}
+        for name, _iterable, _filters, _is_async in expr.clauses:
+            if name not in saved:
+                saved[name] = (name in self.env.values, self.env.values.get(name))
+
+        def collect(index: int) -> None:
+            if index == len(expr.clauses):
+                if expr.kind == "dict":
+                    results.append((self._eval(expr.key), self._eval(expr.value)))
+                else:
+                    results.append(self._eval(expr.value))
+                return
+            name, iterable_expr, filters, _is_async = expr.clauses[index]
+            for item in self._eval(iterable_expr):
+                self.env.set(name, item)
+                if all(self._truthy(self._eval(condition)) for condition in filters):
+                    collect(index + 1)
+
+        try:
+            collect(0)
+        finally:
+            for name, (existed, value) in saved.items():
+                if existed:
+                    self.env.values[name] = value
+                else:
+                    self.env.values.pop(name, None)
+        if expr.kind == "dict":
+            return dict(results)
+        if expr.kind == "set":
+            return set(results)
+        if expr.kind == "generator":
+            return iter(results)
+        return results
+
+    def _get_optional_method(self, value: Any, name: str) -> Any:
+        if isinstance(value, Instance):
+            try:
+                return value.get(name)
+            except RuntimeError:
+                return None
+        return getattr(value, name, None)
+
+    def _call_context_method(self, method: Any, args: tuple[Any, ...] = ()) -> Any:
+        if isinstance(method, BoundMethod):
+            return method.call(self, list(args))
+        if callable(method):
+            return method(*args)
+        return None
 
     def _match_any_pattern(self, patterns: List[Expr], value: Any) -> bool:
         for pattern in patterns:
@@ -1011,19 +1438,40 @@ class Interpreter:
             raise RuntimeError("open expects a string mode")
         return open(path, mode, encoding="utf-8")
 
-    def _invoke_callable(self, target: Any, args: List[Any]) -> Any:
+    def _invoke_callable(
+        self, target: Any, args: List[Any], kwargs: Dict[str, Any] | None = None
+    ) -> Any:
+        kwargs = kwargs or {}
+        if isinstance(target, BytecodeFunction):
+            return target.call(args, kwargs)
         if isinstance(target, Function):
             temp = Interpreter(base_dir=self.base_dir, module_cache=self.module_cache, current_file=self.current_file)
-            return target.call(temp, args)
+            return target.call(temp, args, kwargs)
         if isinstance(target, BoundMethod):
             temp = Interpreter(base_dir=self.base_dir, module_cache=self.module_cache, current_file=self.current_file)
-            return target.function.call(temp, [target.instance] + args)
+            return target.function.call(temp, [target.instance] + args, kwargs)
         if isinstance(target, Class):
             temp = Interpreter(base_dir=self.base_dir, module_cache=self.module_cache, current_file=self.current_file)
-            return target.call(temp, args)
+            return target.call(temp, args, kwargs)
         if callable(target):
-            return target(*args)
+            return target(*args, **kwargs)
         raise RuntimeError("Target is not callable")
+
+    def _get_vm_attribute(self, target: Any, name: str) -> Any:
+        if isinstance(target, str):
+            string_methods = {
+                "trim": lambda: target.strip(),
+                "contains": lambda value: value in target,
+                "ends_with": lambda value: target.endswith(value),
+                "starts_with": lambda value: target.startswith(value),
+            }
+            if name in string_methods:
+                return string_methods[name]
+        if isinstance(target, (Instance, ParentProxy, StructInstance, Module)):
+            return target.get(name)
+        if hasattr(target, name):
+            return getattr(target, name)
+        raise RuntimeError("Attribute access only works on class instances")
 
     def _builtin_create_task(self, target: Any, *args: Any) -> Task:
         return Task(lambda: self._invoke_callable(target, list(args)))
@@ -1333,6 +1781,8 @@ class Interpreter:
         import os as _os
         import random as _random
         import time as _time
+        import re as _re
+        from collections import Counter as _Counter
         from . import process as _process_module
         from . import compiler as _compiler_module
 
@@ -1371,6 +1821,7 @@ class Interpreter:
             {
                 "sleep": self._builtin_sleep,
                 "now": lambda: int(_time.time() * 1000),
+                "date": _module("date", {"today": lambda: _datetime.date.today().isoformat()}),
             },
         )
 
@@ -1388,8 +1839,25 @@ class Interpreter:
                 "read":   lambda path: self._resolve_fs_path(path).read_text(encoding="utf-8"),
                 "write":  lambda path, text: self._resolve_fs_path(path).write_text(str(text), encoding="utf-8"),
                 "exists": lambda path: self._resolve_fs_path(path).exists(),
+                "path": lambda path: self._resolve_fs_path(str(path)),
+                "mkdir": lambda path, parents=True, exist_ok=True: self._resolve_fs_path(str(path)).mkdir(parents=parents, exist_ok=exist_ok),
+                "remove": lambda path: self._resolve_fs_path(str(path)).unlink(),
+                "listdir": lambda path=".": [item.name for item in self._resolve_fs_path(str(path)).iterdir()],
             },
         )
+
+        regex_mod = _module("regex", {
+            "findall": _re.findall,
+            "search": _re.search,
+            "match": _re.match,
+            "sub": _re.sub,
+            "split": _re.split,
+            "compile": _re.compile,
+        })
+        collections_mod = _module("collections", {
+            "count": lambda values: dict(_Counter(values)),
+            "Counter": _Counter,
+        })
 
         os_mod = _module(
             "os",
@@ -1486,36 +1954,35 @@ class Interpreter:
             "process": process_mod,
             "compiler": compiler_mod,
             "clib": clib_mod,
+            "collections": collections_mod,
+            "regex": regex_mod,
         }
 
         self.env.set("http", http_mod)
         self.env.set("string", string_mod)
         self.env.set("fs", fs_mod)
+        self.env.set("regex", regex_mod)
+        self.env.set("collections", collections_mod)
 
     def _bind_args(self, params: List[Param], args: List[Any], env: Environment, kwargs: Dict[str, Any] | None = None) -> Dict[str, Any]:
         bound: Dict[str, Any] = {}
         positional = list(args)
         keywords = dict(kwargs or {})
-        vararg_name = None
-
+        vararg = next((p for p in params if p.is_vararg), None)
+        kwarg = next((p for p in params if p.is_kwarg), None)
+        positional_params = [p for p in params if not p.is_vararg and not p.is_kwarg and not p.is_kwonly]
+        if len(positional) > len(positional_params) and vararg is None:
+            raise RuntimeError("Too many positional arguments")
+        leftovers = positional[len(positional_params):]
+        positional = positional[:len(positional_params)]
+        if vararg is not None:
+            bound[vararg.name] = tuple(leftovers)
         for param in params:
-            if param.is_vararg:
-                vararg_name = param.name
-                break
-
-        required = [p for p in params if not p.is_vararg and p.default is None]
-        if len(positional) < len(required):
-            raise RuntimeError("Not enough arguments")
-
-        if vararg_name is None and len(positional) > len([p for p in params if not p.is_vararg]):
-            raise RuntimeError("Too many arguments")
-
-        for param in params:
-            if param.is_vararg:
-                bound[param.name] = positional
-                positional = []
+            if param.is_vararg or param.is_kwarg:
                 continue
-            if positional:
+            if not param.is_kwonly and positional:
+                if param.name in keywords:
+                    raise RuntimeError(f"Multiple values for argument '{param.name}'")
                 bound[param.name] = positional.pop(0)
             elif param.name in keywords:
                 bound[param.name] = keywords.pop(param.name)
@@ -1523,6 +1990,9 @@ class Interpreter:
                 bound[param.name] = self._eval_in_env(param.default, env)
             else:
                 raise RuntimeError("Missing required argument")
+        if kwarg is not None:
+            bound[kwarg.name] = keywords
+            keywords = {}
         if keywords:
             raise RuntimeError(f"Unexpected keyword argument '{next(iter(keywords))}'")
         for param in params:
@@ -1549,23 +2019,29 @@ class Interpreter:
                 if klass.get_method(method) is None:
                     raise RuntimeError(f"Class '{klass.name}' missing trait method '{method}'")
 
-    def _call_function(self, function: Function, args: List[Any], call_expr: Expr, kwargs: Dict[str, Any] | None = None) -> Any:
+    def _call_function(self, function: Function, args: List[Any], call_expr: Expr, kwargs: Dict[str, Any] | None = None,
+                       method_owner: Optional[Class] = None) -> Any:
         line = getattr(call_expr, "line", None)
         column = getattr(call_expr, "column", None)
         file_name = function.file or (str(self.current_file) if self.current_file is not None else "<module>")
         self.call_stack.append(StackFrame(file_name, line, column, function.name))
+        if method_owner is not None:
+            self._active_method_classes.append(method_owner)
         try:
             return function.call(self, args, kwargs)
         finally:
+            if method_owner is not None:
+                self._active_method_classes.pop()
             self.call_stack.pop()
 
-    def _call_class(self, klass: Class, args: List[Any], call_expr: Expr) -> Any:
+    def _call_class(self, klass: Class, args: List[Any], call_expr: Expr,
+                    kwargs: Dict[str, Any] | None = None) -> Any:
         line = getattr(call_expr, "line", None)
         column = getattr(call_expr, "column", None)
         file_name = str(self.current_file) if self.current_file is not None else "<module>"
         self.call_stack.append(StackFrame(file_name, line, column, klass.name))
         try:
-            return klass.call(self, args)
+            return klass.call(self, args, kwargs)
         finally:
             self.call_stack.pop()
 
@@ -1635,6 +2111,19 @@ class Interpreter:
     def _resolve_module_path(self, module_parts: List[str]) -> Path | None:
         base_dir = self.base_dir if self.base_dir is not None else Path.cwd()
         candidates: List[Path] = []
+
+        if module_parts and module_parts[0].startswith("."):
+            dots = len(module_parts[0])
+            relative_base = base_dir
+            for _ in range(max(0, dots - 1)):
+                relative_base = relative_base.parent
+            relative_parts = module_parts[1:]
+            if relative_parts:
+                candidates.append(relative_base.joinpath(*relative_parts).with_suffix(".nox"))
+                candidates.append(relative_base.joinpath(*relative_parts) / "__init__.nox")
+            else:
+                candidates.append(relative_base / "__init__.nox")
+            return next((candidate for candidate in candidates if candidate.exists()), None)
 
         candidates.append(base_dir.joinpath(*module_parts).with_suffix(".nox"))
         candidates.append(base_dir.joinpath(*module_parts) / "__init__.nox")

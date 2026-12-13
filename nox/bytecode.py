@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 import hashlib
-import pickle
+import logging
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List
 
-from .ast_nodes import Assign, Binary, Call, CompoundAssign, ConstDef, Define, Expr, For, FString, GetAttr, If, Lambda, ListLiteral, Literal, Print, Program, RepeatTimes, Return, Stmt, Ternary, Var, While
+from .ast_nodes import Assert, Assign, Await, Binary, Call, CompoundAssign, ConstDef, Define, Expr, ExprStmt, For, FString, GetAttr, If, Lambda, ListLiteral, Literal, Print, Program, RepeatTimes, Return, Stmt, Ternary, Unary, Var, While
 from .lexer import Lexer
 from .parser import Parser
+from .debug import CORE_LEVEL
 
-MAGIC = b"NOXBC1"
-VERSION = 2
+_logger = logging.getLogger("nox.vm")
+
+MAGIC = b"NOXBC"
+LEGACY_MAGIC = b"NOXBC1"
+LEGACY_FORMAT_VERSION = 3
 
 OPCODES = {
     "LOAD_CONST": 1,
@@ -35,6 +39,15 @@ OPCODES = {
     "FSTRING_BUILD": 18,
     "CONST_STORE": 19,
     "GET_ATTR": 20,
+    "DECORATE": 21,
+    "STAR_ARG": 22,
+    "KEYWORD_ARG": 23,
+    "STAR_KWARG": 24,
+    "AWAIT": 25,
+    "TO_BOOL": 26,
+    "UNARY_OP": 27,
+    "ASSERT": 28,
+    "ASSERT_FAIL": 29,
 }
 OPCODE_TO_NAME = {value: key for key, value in OPCODES.items()}
 
@@ -52,8 +65,24 @@ BINARY_OP_CODES = {
     "**": 11,
     "??": 12,
     "in": 13,
+    "//": 14,
+    "%": 15,
+    "&": 16,
+    "|": 17,
+    "^": 18,
+    "<<": 19,
+    ">>": 20,
+    "is": 21,
+    "is not": 22,
+    "not in": 23,
 }
 BINARY_OP_TO_NAME = {value: key for key, value in BINARY_OP_CODES.items()}
+UNARY_OP_CODES = {"+": 1, "-": 2, "not": 3}
+UNARY_OP_TO_NAME = {value: key for key, value in UNARY_OP_CODES.items()}
+
+
+class UnsupportedBytecodeError(RuntimeError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -71,10 +100,37 @@ class CodeObject:
 
 
 @dataclass
+class ParameterCode:
+    name: str
+    default: CodeObject | None = None
+    is_vararg: bool = False
+    annotation: str | None = None
+    is_kwarg: bool = False
+    is_kwonly: bool = False
+
+
+@dataclass
 class FunctionCode:
     name: str
-    params: List[str]
+    params: List[ParameterCode]
     code: CodeObject
+    is_async: bool = False
+
+
+@dataclass(frozen=True)
+class _StarPositional:
+    value: Any
+
+
+@dataclass(frozen=True)
+class _NamedArgument:
+    name: str
+    value: Any
+
+
+@dataclass(frozen=True)
+class _StarKeyword:
+    value: Any
 
 
 class BytecodeCompiler:
@@ -82,21 +138,33 @@ class BytecodeCompiler:
         self.instructions: List[Instruction] = []
         self.consts: List[Any] = []
         self.names: List[str] = []
+        self._const_indices: Dict[Any, int] = {}
+        self._name_indices: Dict[str, int] = {}
         self.functions: List[FunctionCode] = []
 
     def _const_index(self, value: Any) -> int:
-        for idx, item in enumerate(self.consts):
-            if item == value:
-                return idx
+        try:
+            if value in self._const_indices:
+                return self._const_indices[value]
+        except TypeError:
+            for idx, item in enumerate(self.consts):
+                if item == value:
+                    return idx
         self.consts.append(value)
-        return len(self.consts) - 1
+        index = len(self.consts) - 1
+        try:
+            self._const_indices[value] = index
+        except TypeError:
+            pass
+        return index
 
     def _name_index(self, name: str) -> int:
-        for idx, item in enumerate(self.names):
-            if item == name:
-                return idx
+        if name in self._name_indices:
+            return self._name_indices[name]
         self.names.append(name)
-        return len(self.names) - 1
+        index = len(self.names) - 1
+        self._name_indices[name] = index
+        return index
 
     def _emit(self, op: str, arg: Any = None) -> None:
         self.instructions.append(Instruction(op, arg))
@@ -108,6 +176,8 @@ class BytecodeCompiler:
         self.instructions.clear()
         self.consts.clear()
         self.names.clear()
+        self._const_indices.clear()
+        self._name_indices.clear()
         self.functions.clear()
         for stmt in program.statements:
             self._compile_stmt(stmt)
@@ -119,6 +189,8 @@ class BytecodeCompiler:
             self._emit("STORE_NAME", self._name_index(stmt.name))
             return
         if isinstance(stmt, CompoundAssign):
+            if stmt.op not in BINARY_OP_CODES:
+                raise NotImplementedError(f"Bytecode compiler does not support operator: {stmt.op}")
             self._emit("LOAD_NAME", self._name_index(stmt.name))
             self._compile_expr(stmt.value)
             self._emit("BINARY_OP", stmt.op)
@@ -133,6 +205,22 @@ class BytecodeCompiler:
                 self._compile_expr(value)
             self._emit("PRINT_MANY", len(stmt.values))
             return
+        if isinstance(stmt, ExprStmt):
+            self._compile_expr(stmt.expr)
+            self._emit("POP")
+            return
+        if isinstance(stmt, Assert):
+            self._compile_expr(stmt.condition)
+            success_jump = self._emit_jump("JUMP_IF_FALSE")
+            end_jump = self._emit_jump("JUMP")
+            self._patch(success_jump, len(self.instructions))
+            if stmt.message is None:
+                self._emit("LOAD_CONST", self._const_index("Assertion failed"))
+            else:
+                self._compile_expr(stmt.message)
+            self._emit("ASSERT_FAIL")
+            self._patch(end_jump, len(self.instructions))
+            return
         if isinstance(stmt, Return):
             if stmt.value is None:
                 self._emit("LOAD_CONST", self._const_index(None))
@@ -143,8 +231,22 @@ class BytecodeCompiler:
         if isinstance(stmt, Define):
             nested = BytecodeCompiler().compile(Program(stmt.body))
             function_index = len(self.functions)
-            self.functions.append(FunctionCode(stmt.name, [param.name for param in stmt.params], nested))
+            params = [
+                ParameterCode(
+                    param.name,
+                    self._compile_default(param.default),
+                    param.is_vararg,
+                    param.annotation,
+                    param.is_kwarg,
+                    param.is_kwonly,
+                )
+                for param in stmt.params
+            ]
+            self.functions.append(FunctionCode(stmt.name, params, nested, stmt.is_async))
             self._emit("MAKE_FUNCTION", function_index)
+            for decorator in reversed(stmt.decorators or []):
+                self._compile_expr(decorator)
+                self._emit("DECORATE")
             self._emit("STORE_NAME", self._name_index(stmt.name))
             return
         if isinstance(stmt, If):
@@ -170,6 +272,8 @@ class BytecodeCompiler:
                 self._patch(jump, len(self.instructions))
             return
         if isinstance(stmt, While):
+            if stmt.else_body is not None:
+                raise NotImplementedError("Bytecode compiler does not support while-else")
             start = len(self.instructions)
             self._compile_expr(stmt.condition)
             exit_jump = len(self.instructions)
@@ -180,6 +284,8 @@ class BytecodeCompiler:
             self._patch(exit_jump, len(self.instructions))
             return
         if isinstance(stmt, RepeatTimes):
+            if stmt.else_body is not None:
+                raise NotImplementedError("Bytecode compiler does not support repeat-else")
             self._compile_expr(stmt.count)
             self._emit("REPEAT_INIT", len(self.instructions) + 1)
             start = len(self.instructions)
@@ -188,6 +294,8 @@ class BytecodeCompiler:
             self._emit("REPEAT_NEXT", start)
             return
         if isinstance(stmt, For):
+            if stmt.names and len(stmt.names) != 1:
+                raise NotImplementedError("Bytecode compiler does not support unpacking for-targets")
             self._compile_expr(stmt.iterable)
             self._emit("GET_ITER")
             start = len(self.instructions)
@@ -209,15 +317,52 @@ class BytecodeCompiler:
             self._emit("LOAD_NAME", self._name_index(expr.name))
             return
         if isinstance(expr, Binary):
+            if expr.op == "and":
+                self._compile_expr(expr.left)
+                false_jump = self._emit_jump("JUMP_IF_FALSE")
+                self._compile_expr(expr.right)
+                self._emit("TO_BOOL")
+                end_jump = self._emit_jump("JUMP")
+                self._patch(false_jump, len(self.instructions))
+                self._emit("LOAD_CONST", self._const_index(False))
+                self._patch(end_jump, len(self.instructions))
+                return
+            if expr.op == "or":
+                self._compile_expr(expr.left)
+                eval_right = self._emit_jump("JUMP_IF_FALSE")
+                self._emit("LOAD_CONST", self._const_index(True))
+                end_jump = self._emit_jump("JUMP")
+                self._patch(eval_right, len(self.instructions))
+                self._compile_expr(expr.right)
+                self._emit("TO_BOOL")
+                self._patch(end_jump, len(self.instructions))
+                return
+            if expr.op not in BINARY_OP_CODES:
+                raise NotImplementedError(f"Bytecode compiler does not support operator: {expr.op}")
             self._compile_expr(expr.left)
             self._compile_expr(expr.right)
             self._emit("BINARY_OP", expr.op)
             return
         if isinstance(expr, Call):
+            if isinstance(expr.callee, Var) and expr.callee.name == "parent":
+                raise NotImplementedError("parent() requires AST class-method context")
             self._compile_expr(expr.callee)
             for arg in expr.args:
                 self._compile_expr(arg)
-            self._emit("CALL", len(expr.args))
+            count = len(expr.args)
+            for arg in expr.star_args or []:
+                self._compile_expr(arg)
+                self._emit("STAR_ARG")
+                count += 1
+            for name, value in expr.keywords or []:
+                self._compile_expr(value)
+                self._emit("KEYWORD_ARG", self._name_index(name))
+                count += 1
+            for arg in expr.star_kwargs or []:
+                self._compile_expr(arg)
+                self._emit("STAR_KWARG")
+                count += 1
+            self._emit("CALL", count)
             return
         if isinstance(expr, GetAttr):
             self._compile_expr(expr.target)
@@ -226,8 +371,29 @@ class BytecodeCompiler:
         if isinstance(expr, Lambda):
             nested = BytecodeCompiler().compile(Program([Return(expr.body)]))
             function_index = len(self.functions)
-            self.functions.append(FunctionCode("<lambda>", [param.name for param in expr.params], nested))
+            params = [
+                ParameterCode(
+                    param.name,
+                    self._compile_default(param.default),
+                    param.is_vararg,
+                    param.annotation,
+                    param.is_kwarg,
+                    param.is_kwonly,
+                )
+                for param in expr.params
+            ]
+            self.functions.append(FunctionCode("<lambda>", params, nested))
             self._emit("MAKE_FUNCTION", function_index)
+            return
+        if isinstance(expr, Await):
+            self._compile_expr(expr.expr)
+            self._emit("AWAIT")
+            return
+        if isinstance(expr, Unary):
+            if expr.op not in UNARY_OP_CODES:
+                raise NotImplementedError(f"Bytecode compiler does not support unary operator: {expr.op}")
+            self._compile_expr(expr.expr)
+            self._emit("UNARY_OP", expr.op)
             return
         if isinstance(expr, FString):
             for part in expr.parts:
@@ -252,6 +418,11 @@ class BytecodeCompiler:
             self._emit("LIST_BUILD", len(expr.items))
             return
         raise NotImplementedError(f"Bytecode compiler does not support expression: {type(expr).__name__}")
+
+    def _compile_default(self, expr: Expr | None) -> CodeObject | None:
+        if expr is None:
+            return None
+        return BytecodeCompiler().compile(Program([Return(expr)]))
 
     def _emit_jump(self, op: str) -> int:
         index = len(self.instructions)
@@ -295,14 +466,16 @@ def _decode_scalar(data: bytes, offset: int) -> tuple[Any, int]:
     raise ValueError(f"Unsupported constant tag: {tag}")
 
 
-def _serialize_code(code: CodeObject, version: int = VERSION) -> bytes:
+def _serialize_code(code: CodeObject, version: int | None = None) -> bytes:
+    legacy = version is not None
     payload = bytearray()
-    payload.extend(MAGIC)
-    payload.extend(struct.pack("<B", version))
+    payload.extend(LEGACY_MAGIC if legacy else MAGIC)
+    if legacy:
+        payload.extend(struct.pack("<B", version))
     payload.extend(struct.pack("<I", len(code.instructions)))
     payload.extend(struct.pack("<I", len(code.consts)))
     payload.extend(struct.pack("<I", len(code.names)))
-    if version >= 2:
+    if not legacy or version >= 2:
         payload.extend(struct.pack("<I", len(code.functions)))
 
     for instruction in code.instructions:
@@ -312,6 +485,8 @@ def _serialize_code(code: CodeObject, version: int = VERSION) -> bytes:
         payload.append(opcode)
         if instruction.op == "BINARY_OP":
             arg = BINARY_OP_CODES.get(str(instruction.arg), 0)
+        elif instruction.op == "UNARY_OP":
+            arg = UNARY_OP_CODES.get(str(instruction.arg), 0)
         else:
             arg = int(instruction.arg) if instruction.arg is not None else 0
         payload.extend(struct.pack("<H", arg))
@@ -328,11 +503,28 @@ def _serialize_code(code: CodeObject, version: int = VERSION) -> bytes:
         function_name = function.name.encode("utf-8")
         payload.extend(struct.pack("<I", len(function_name)))
         payload.extend(function_name)
+        if not legacy or version >= 3:
+            payload.extend(struct.pack("<B", int(function.is_async)))
         payload.extend(struct.pack("<I", len(function.params)))
-        for param in function.params:
-            encoded = param.encode("utf-8")
+        for raw_param in function.params:
+            param = raw_param if isinstance(raw_param, ParameterCode) else ParameterCode(raw_param)
+            name = param.name
+            encoded = name.encode("utf-8")
             payload.extend(struct.pack("<I", len(encoded)))
             payload.extend(encoded)
+            if not legacy or version >= 3:
+                flags = (
+                    (1 if param.is_vararg else 0)
+                    | (2 if param.is_kwarg else 0)
+                    | (4 if param.is_kwonly else 0)
+                )
+                payload.extend(struct.pack("<B", flags))
+                annotation = (param.annotation or "").encode("utf-8")
+                payload.extend(struct.pack("<I", len(annotation)))
+                payload.extend(annotation)
+                default = _serialize_code(param.default, version) if param.default else b""
+                payload.extend(struct.pack("<I", len(default)))
+                payload.extend(default)
         nested = _serialize_code(function.code, version)
         payload.extend(struct.pack("<I", len(nested)))
         payload.extend(nested)
@@ -341,13 +533,18 @@ def _serialize_code(code: CodeObject, version: int = VERSION) -> bytes:
 
 
 def _deserialize_code(blob: bytes) -> CodeObject:
-    if not blob.startswith(MAGIC):
+    legacy = blob.startswith(LEGACY_MAGIC)
+    if not legacy and not blob.startswith(MAGIC):
         raise ValueError("Invalid .noxc file header")
-    offset = len(MAGIC)
-    version = struct.unpack_from("<B", blob, offset)[0]
-    offset += 1
-    if version not in {1, VERSION}:
-        raise ValueError(f"Unsupported .noxc version: {version}")
+    if legacy:
+        offset = len(LEGACY_MAGIC)
+        version = struct.unpack_from("<B", blob, offset)[0]
+        offset += 1
+        if version not in {1, 2, LEGACY_FORMAT_VERSION}:
+            raise ValueError(f"Unsupported legacy .noxc version: {version}")
+    else:
+        offset = len(MAGIC)
+        version = LEGACY_FORMAT_VERSION
 
     instruction_count = struct.unpack_from("<I", blob, offset)[0]
     offset += 4
@@ -356,7 +553,7 @@ def _deserialize_code(blob: bytes) -> CodeObject:
     name_count = struct.unpack_from("<I", blob, offset)[0]
     offset += 4
     function_count = 0
-    if version >= 2:
+    if not legacy or version >= 2:
         function_count = struct.unpack_from("<I", blob, offset)[0]
         offset += 4
 
@@ -368,7 +565,9 @@ def _deserialize_code(blob: bytes) -> CodeObject:
         offset += 2
         op_name = OPCODE_TO_NAME.get(opcode, "UNKNOWN")
         if op_name == "BINARY_OP":
-            arg = BINARY_OP_TO_NAME.get(arg, "+")
+            arg = BINARY_OP_TO_NAME.get(arg, "?")
+        elif op_name == "UNARY_OP":
+            arg = UNARY_OP_TO_NAME.get(arg, "?")
         instructions.append(Instruction(op_name, arg))
 
     consts: List[Any] = []
@@ -389,19 +588,50 @@ def _deserialize_code(blob: bytes) -> CodeObject:
         offset += 4
         function_name = blob[offset : offset + name_length].decode("utf-8")
         offset += name_length
+        has_extended_params = not legacy or version >= 3
+        is_async = bool(blob[offset]) if has_extended_params else False
+        if has_extended_params:
+            offset += 1
         param_count = struct.unpack_from("<I", blob, offset)[0]
         offset += 4
-        params = []
+        params: list[ParameterCode] = []
         for _ in range(param_count):
             length = struct.unpack_from("<I", blob, offset)[0]
             offset += 4
-            params.append(blob[offset : offset + length].decode("utf-8"))
+            param_name = blob[offset : offset + length].decode("utf-8")
             offset += length
+            if has_extended_params:
+                flags = blob[offset]
+                offset += 1
+                annotation_length = struct.unpack_from("<I", blob, offset)[0]
+                offset += 4
+                annotation = blob[offset : offset + annotation_length].decode("utf-8") or None
+                offset += annotation_length
+                default_length = struct.unpack_from("<I", blob, offset)[0]
+                offset += 4
+                default_code = (
+                    _deserialize_code(blob[offset : offset + default_length])
+                    if default_length
+                    else None
+                )
+                offset += default_length
+                params.append(
+                    ParameterCode(
+                        param_name,
+                        default_code,
+                        bool(flags & 1),
+                        annotation,
+                        bool(flags & 2),
+                        bool(flags & 4),
+                    )
+                )
+            else:
+                params.append(ParameterCode(param_name))
         nested_length = struct.unpack_from("<I", blob, offset)[0]
         offset += 4
         nested = _deserialize_code(blob[offset : offset + nested_length])
         offset += nested_length
-        functions.append(FunctionCode(function_name, params, nested))
+        functions.append(FunctionCode(function_name, params, nested, is_async))
 
     return CodeObject(instructions=instructions, consts=consts, names=names, functions=functions)
 
@@ -412,22 +642,39 @@ def compile_nox_file(source: str, source_path: str = "program.nox", output_path:
     tokens = Lexer(source).tokenize()
     program = Parser(tokens).parse()
     code = BytecodeCompiler().compile(program)
-    target.write_bytes(_serialize_code(code, 2))
+    serialized = _serialize_code(code)
+    target.write_bytes(serialized)
+    _logger.log(
+        CORE_LEVEL,
+        "wrote bytecode file=%s format=versionless bytes=%d",
+        target,
+        len(serialized),
+    )
+    source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    bytecode_digest = hashlib.sha256(serialized).hexdigest()
     target.with_suffix(target.suffix + ".sha256").write_text(
-        hashlib.sha256(source.encode("utf-8")).hexdigest(), encoding="ascii"
+        f"{source_digest} {bytecode_digest}\n", encoding="ascii"
     )
     return str(target)
 
 
 def is_noxc_current(source: str, source_path: str | Path, bytecode_path: str | Path) -> bool:
-    source_file = Path(source_path)
     target = Path(bytecode_path)
     digest_file = target.with_suffix(target.suffix + ".sha256")
     if not target.exists() or not digest_file.exists():
         return False
     try:
-        expected = hashlib.sha256(source.encode("utf-8")).hexdigest()
-        return digest_file.read_text(encoding="ascii").strip() == expected
+        stored_source_digest, separator, stored_bytecode_digest = digest_file.read_text(
+            encoding="ascii"
+        ).strip().partition(" ")
+        if not separator:
+            return False
+        expected_source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+        expected_bytecode_digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        return (
+            stored_source_digest == expected_source_digest
+            and stored_bytecode_digest == expected_bytecode_digest
+        )
     except OSError:
         return False
 
@@ -435,24 +682,19 @@ def is_noxc_current(source: str, source_path: str | Path, bytecode_path: str | P
 def load_noxc(path: str | Path) -> CodeObject:
     raw_path = Path(path)
     raw = raw_path.read_bytes()
-    if raw.startswith(MAGIC):
-        version = struct.unpack_from("<B", raw, len(MAGIC))[0]
+    if raw.startswith(LEGACY_MAGIC):
+        version = struct.unpack_from("<B", raw, len(LEGACY_MAGIC))[0]
+        _logger.log(CORE_LEVEL, "loaded legacy bytecode file=%s version=%d", raw_path, version)
         if version == 0:
             return CodeObject(instructions=[], consts=[], names=[])
         return _deserialize_code(raw)
+    if raw.startswith(MAGIC):
+        _logger.log(CORE_LEVEL, "loaded bytecode file=%s format=versionless", raw_path)
+        return _deserialize_code(raw)
 
-    try:
-        payload = pickle.loads(raw)
-    except Exception as exc:
-        raise TypeError(f"Invalid .noxc payload in '{raw_path}'") from exc
-
-    if isinstance(payload, CodeObject):
-        return payload
-    if isinstance(payload, dict) and "code" in payload:
-        code = payload["code"]
-        if isinstance(code, CodeObject):
-            return code
-    raise TypeError(f"Invalid .noxc payload in '{raw_path}'")
+    raise TypeError(
+        f"Invalid .noxc payload in '{raw_path}': expected a NOXBC bytecode file"
+    )
 
 
 def disassemble(code: CodeObject) -> list[str]:
@@ -482,30 +724,134 @@ def disassemble(code: CodeObject) -> list[str]:
 class BytecodeFunction:
     function_code: FunctionCode
     closure: Dict[str, Any]
+    call_handler: Callable[[Any, List[Any], Dict[str, Any]], Any] | None = None
+    attribute_handler: Callable[[Any, str], Any] | None = None
 
-    def call(self, args: List[Any]) -> Any:
-        if len(args) != len(self.function_code.params):
-            raise TypeError(
-                f"{self.function_code.name}() takes {len(self.function_code.params)} arguments"
-            )
+    def call(self, args: List[Any], kwargs: Dict[str, Any] | None = None) -> Any:
         local = dict(self.closure)
-        local.update(zip(self.function_code.params, args))
-        return VirtualMachine(local).run(self.function_code.code)
+        keywords = dict(kwargs or {})
+        params = [
+            param if isinstance(param, ParameterCode) else ParameterCode(param)
+            for param in self.function_code.params
+        ]
+        positional_params = [
+            param for param in params
+            if not param.is_vararg and not param.is_kwarg and not param.is_kwonly
+        ]
+        if len(args) > len(positional_params) and not any(p.is_vararg for p in params):
+            raise TypeError(f"{self.function_code.name}() got too many positional arguments")
+        extra_args = args[len(positional_params):]
+        positional = iter(args[:len(positional_params)])
+        vararg = next((p for p in params if p.is_vararg), None)
+        kwarg = next((p for p in params if p.is_kwarg), None)
+        if vararg is not None:
+            local[vararg.name] = tuple(extra_args)
+
+        for param in params:
+            if param.is_vararg or param.is_kwarg:
+                continue
+            has_positional = False
+            value = None
+            if not param.is_kwonly:
+                try:
+                    value = next(positional)
+                    has_positional = True
+                except StopIteration:
+                    pass
+            if has_positional:
+                if param.name in keywords:
+                    raise TypeError(f"Multiple values for argument '{param.name}'")
+            elif param.name in keywords:
+                value = keywords.pop(param.name)
+            elif param.default is not None:
+                value = VirtualMachine(local, self.call_handler, self.attribute_handler).run(param.default)
+            else:
+                raise TypeError(f"Missing required argument '{param.name}'")
+
+            expected = {"int": int, "float": float, "string": str, "bool": bool}.get(param.annotation)
+            if expected is not None and not isinstance(value, expected):
+                raise TypeError(f"Argument '{param.name}' expected {param.annotation}")
+            local[param.name] = value
+
+        if kwarg is not None:
+            local[kwarg.name] = keywords
+            keywords = {}
+        if keywords:
+            raise TypeError(f"Unexpected keyword argument '{next(iter(keywords))}'")
+
+        result = VirtualMachine(
+            local, self.call_handler, self.attribute_handler
+        ).run(self.function_code.code)
+        if self.function_code.is_async:
+            from .interpreter import AsyncResult
+            return AsyncResult(result)
+        return result
 
 
 class VirtualMachine:
-    def __init__(self, globals_map: Dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        globals_map: Dict[str, Any] | None = None,
+        call_handler: Callable[[Any, List[Any], Dict[str, Any]], Any] | None = None,
+        attribute_handler: Callable[[Any, str], Any] | None = None,
+    ) -> None:
         self.globals: Dict[str, Any] = {} if globals_map is None else dict(globals_map)
         self.stack: List[Any] = []
         self.constants: set[str] = set()
+        self.call_handler = call_handler
+        self.attribute_handler = attribute_handler
+
+    def validate(self, code: CodeObject) -> None:
+        for instruction in code.instructions:
+            if instruction.op not in OPCODES:
+                raise UnsupportedBytecodeError(
+                    f"VM does not support opcode '{instruction.op}'"
+                )
+            if instruction.op in {"LOAD_CONST"}:
+                valid = isinstance(instruction.arg, int) and 0 <= instruction.arg < len(code.consts)
+            elif instruction.op in {"LOAD_NAME", "STORE_NAME", "CONST_STORE", "GET_ATTR", "KEYWORD_ARG"}:
+                valid = isinstance(instruction.arg, int) and 0 <= instruction.arg < len(code.names)
+            elif instruction.op == "MAKE_FUNCTION":
+                valid = isinstance(instruction.arg, int) and 0 <= instruction.arg < len(code.functions)
+            elif instruction.op in {"JUMP", "JUMP_IF_FALSE", "FOR_ITER", "REPEAT_INIT", "REPEAT_NEXT"}:
+                valid = isinstance(instruction.arg, int) and 0 <= instruction.arg <= len(code.instructions)
+            elif instruction.op in {"CALL", "PRINT_MANY", "FSTRING_BUILD", "LIST_BUILD"}:
+                valid = isinstance(instruction.arg, int) and instruction.arg >= 0
+            elif instruction.op == "ASSERT_FAIL":
+                valid = True
+            elif instruction.op == "BINARY_OP":
+                valid = instruction.arg in BINARY_OP_CODES
+            elif instruction.op == "UNARY_OP":
+                valid = instruction.arg in UNARY_OP_CODES
+            else:
+                valid = True
+            if not valid:
+                raise UnsupportedBytecodeError(
+                    f"VM cannot execute malformed {instruction.op} instruction"
+                )
+
+        for function in code.functions:
+            self.validate(function.code)
+            for param in function.params:
+                if isinstance(param, ParameterCode) and param.default is not None:
+                    self.validate(param.default)
 
     def run(self, code: CodeObject) -> Any:
+        self.validate(code)
         self.stack.clear()
         pc = 0
         while pc < len(code.instructions):
             instruction = code.instructions[pc]
             op = instruction.op
             arg = instruction.arg
+            _logger.log(
+                CORE_LEVEL,
+                "VM pc=%d op=%s arg=%r stack=%r",
+                pc,
+                op,
+                arg,
+                self.stack,
+            )
 
             if op == "LOAD_CONST":
                 self.stack.append(code.consts[arg])
@@ -526,21 +872,27 @@ class VirtualMachine:
             elif op == "GET_ATTR":
                 target = self.stack.pop()
                 name = code.names[arg]
-                if isinstance(target, str):
-                    methods = {
-                        "trim": lambda: target.strip(),
-                        "contains": lambda value: value in target,
-                        "starts_with": lambda value: target.startswith(value),
-                        "ends_with": lambda value: target.endswith(value),
-                    }
-                    if name in methods:
-                        self.stack.append(methods[name])
-                        pc += 1
-                        continue
-                self.stack.append(getattr(target, name))
+                if self.attribute_handler is not None:
+                    self.stack.append(self.attribute_handler(target, name))
+                else:
+                    self.stack.append(getattr(target, name))
             elif op == "MAKE_FUNCTION":
                 function_code = code.functions[arg]
-                self.stack.append(BytecodeFunction(function_code, self.globals))
+                self.stack.append(
+                    BytecodeFunction(
+                        function_code, self.globals, self.call_handler, self.attribute_handler
+                    )
+                )
+            elif op == "DECORATE":
+                decorator = self.stack.pop()
+                target = self.stack.pop()
+                self.stack.append(self._call(decorator, [target], {}))
+            elif op == "STAR_ARG":
+                self.stack.append(_StarPositional(self.stack.pop()))
+            elif op == "KEYWORD_ARG":
+                self.stack.append(_NamedArgument(code.names[arg], self.stack.pop()))
+            elif op == "STAR_KWARG":
+                self.stack.append(_StarKeyword(self.stack.pop()))
             elif op == "LIST_BUILD":
                 items = self.stack[-arg:] if arg else []
                 if arg:
@@ -550,6 +902,18 @@ class VirtualMachine:
                 right = self.stack.pop()
                 left = self.stack.pop()
                 self.stack.append(self._apply_binary_op(left, arg, right))
+            elif op == "UNARY_OP":
+                value = self.stack.pop()
+                if arg == "+":
+                    self.stack.append(+value)
+                elif arg == "-":
+                    self.stack.append(-value)
+                elif arg == "not":
+                    self.stack.append(not bool(value))
+                else:
+                    raise UnsupportedBytecodeError(f"Unsupported unary bytecode operator: {arg}")
+            elif op == "TO_BOOL":
+                self.stack.append(bool(self.stack.pop()))
             elif op == "PRINT":
                 value = self.stack.pop()
                 print(value)
@@ -563,8 +927,18 @@ class VirtualMachine:
                 if arg:
                     del self.stack[-arg:]
                 self.stack.append("".join(str(value) for value in values))
+            elif op == "AWAIT":
+                value = self.stack.pop()
+                from .interpreter import AsyncResult, Task
+                if isinstance(value, Task):
+                    value = value.result()
+                elif isinstance(value, AsyncResult):
+                    value = value.value
+                self.stack.append(value)
             elif op == "POP":
                 self.stack.pop()
+            elif op == "ASSERT_FAIL":
+                raise AssertionError(self.stack.pop())
             elif op == "RETURN":
                 return self.stack.pop()
             elif op == "JUMP":
@@ -585,16 +959,22 @@ class VirtualMachine:
                     pc = arg
                     continue
             elif op == "CALL":
-                args = self.stack[-arg:] if arg else []
+                entries = self.stack[-arg:] if arg else []
                 if arg:
                     del self.stack[-arg:]
                 callee = self.stack.pop()
-                if isinstance(callee, BytecodeFunction):
-                    self.stack.append(callee.call(args))
-                elif callable(callee):
-                    self.stack.append(callee(*args))
-                else:
-                    raise TypeError("Can only call functions in bytecode")
+                args: list[Any] = []
+                kwargs: dict[str, Any] = {}
+                for entry in entries:
+                    if isinstance(entry, _StarPositional):
+                        args.extend(entry.value)
+                    elif isinstance(entry, _NamedArgument):
+                        kwargs[entry.name] = entry.value
+                    elif isinstance(entry, _StarKeyword):
+                        kwargs.update(entry.value)
+                    else:
+                        args.append(entry)
+                self.stack.append(self._call(callee, args, kwargs))
             elif op == "REPEAT_INIT":
                 count = self.stack.pop()
                 if not isinstance(count, int):
@@ -643,4 +1023,33 @@ class VirtualMachine:
             return right if left is None else left
         if op == "in":
             return left in right
+        if op == "//":
+            return left // right
+        if op == "%":
+            return left % right
+        if op == "&":
+            return left & right
+        if op == "|":
+            return left | right
+        if op == "^":
+            return left ^ right
+        if op == "<<":
+            return left << right
+        if op == ">>":
+            return left >> right
+        if op == "is":
+            return left is right
+        if op == "is not":
+            return left is not right
+        if op == "not in":
+            return left not in right
         raise NotImplementedError(f"Unsupported binary opcode: {op}")
+
+    def _call(self, callee: Any, args: List[Any], kwargs: Dict[str, Any]) -> Any:
+        if isinstance(callee, BytecodeFunction):
+            return callee.call(args, kwargs)
+        if self.call_handler is not None:
+            return self.call_handler(callee, args, kwargs)
+        if callable(callee):
+            return callee(*args, **kwargs)
+        raise TypeError("Can only call functions in bytecode")
