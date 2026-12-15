@@ -100,6 +100,7 @@ from .errors import (
     NoxIndexError,
     NoxZeroDivisionError,
     NoxImportError,
+    NoxFileNotFoundError,
     NoxSyntaxError,
     StackFrame,
 )
@@ -910,16 +911,19 @@ class Interpreter:
             self.env.set(stmt.name, klass)
             return
         if isinstance(stmt, ImportModule):
-            module = self._load_module(stmt.module)
+            try:
+                module = self._load_module(stmt.module)
+            except FileNotFoundError as exc:
+                raise NoxImportError(str(exc)) from None
             name = stmt.alias if stmt.alias is not None else stmt.module[-1]
             self.env.set(name, module)
             return
         if isinstance(stmt, ImportFrom):
             try:
                 module = self._load_module(stmt.module)
-            except FileNotFoundError:
+            except FileNotFoundError as exc:
                 if not (stmt.module and stmt.module[0].startswith(".")):
-                    raise
+                    raise NoxImportError(str(exc)) from None
                 module = Module(".".join(stmt.module), {})
             for name, alias in stmt.names:
                 value = None
@@ -1111,10 +1115,11 @@ class Interpreter:
             raise NoxZeroDivisionError(str(exc), line, column, stack=stack) from None
         except FileNotFoundError as exc:
             stack = self._build_stack(line, column)
-            raise NoxImportError(str(exc), line, column, stack=stack) from None
+            raise NoxFileNotFoundError(str(exc), line, column, stack=stack) from None
         except Exception as exc:
             stack = self._build_stack(line, column)
             wrapped = NoxRuntimeError(str(exc), line, column, stack=stack)
+            wrapped.display_name = type(exc).__name__
             wrapped.original_exception = exc
             raise wrapped from None
 
@@ -1727,9 +1732,52 @@ class Interpreter:
                     self.end_headers()
                     self.wfile.write(b"Internal Server Error")
                     if log_enabled:
-                        import traceback as _traceback
                         print(f"{self.command} {parsed.path} 500", file=_sys.__stdout__, flush=True)
-                        _traceback.print_exception(type(exc), exc, exc.__traceback__, file=_sys.__stdout__)
+                        error_name = getattr(exc, "display_name", type(exc).__name__)
+                        if isinstance(exc, NoxRuntimeError) and exc.stack:
+                            frame = exc.stack[-1]
+                            error_file = frame.file or "<module>"
+                            error_line = frame.line if frame.line is not None else exc.line
+                            scope = frame.name
+                        else:
+                            frame = interpreter.call_stack[-1] if interpreter.call_stack else None
+                            error_file = (
+                                frame.file if frame and frame.file else
+                                str(interpreter.current_file) if interpreter.current_file else "<module>"
+                            )
+                            error_line = (
+                                frame.line if frame and frame.line is not None else
+                                getattr(exc, "line", None) or interpreter.module_line
+                            )
+                            scope = frame.name if frame else None
+
+                        print("Traceback:", file=_sys.__stdout__)
+                        line_label = str(error_line) if error_line is not None else "?"
+                        scope_label = f" in {scope}" if scope and scope != "<module>" else ""
+                        print(
+                            f"  Error in {error_file} at line {line_label}{scope_label}:",
+                            file=_sys.__stdout__,
+                        )
+
+                        if error_line is not None and error_file != "<module>":
+                            try:
+                                source_lines = Path(error_file).read_text(encoding="utf-8").splitlines()
+                            except (OSError, UnicodeError):
+                                source_lines = []
+                            if 1 <= error_line <= len(source_lines):
+                                start = max(1, error_line - 3)
+                                end = min(len(source_lines), error_line + 3)
+                                width = len(str(end))
+                                for number in range(start, end + 1):
+                                    marker = ">" if number == error_line else " "
+                                    print(
+                                        f"  {marker} {number:>{width}} {source_lines[number - 1]}",
+                                        file=_sys.__stdout__,
+                                    )
+
+                        print(file=_sys.__stdout__)
+                        print(f"{error_name}: {exc}", file=_sys.__stdout__)
+                        _sys.__stdout__.flush()
                     return
 
                 status = 200

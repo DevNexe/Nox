@@ -62,3 +62,9 @@ class NoxImportError(NoxRuntimeError):
     def __init__(self, message: str, line: int | None = None, column: int | None = None, stack=None) -> None:
         super().__init__(message, line, column, stack)
         self.display_name = "ImportError"
+
+
+class NoxFileNotFoundError(NoxRuntimeError):
+    def __init__(self, message: str, line: int | None = None, column: int | None = None, stack=None) -> None:
+        super().__init__(message, line, column, stack)
+        self.display_name = "FileNotFoundError"
