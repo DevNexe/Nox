@@ -546,7 +546,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     configure_debug(getattr(args, "debug", None))
 
     if args.version:
-        console.print(f"Nox version: {_read_version_from_info_cfg()}")
+        version_text = Text("Nox version: ")
+        version_text.append(f"v{_read_version_from_info_cfg()}", style="bold cyan")
+        console.print(version_text)
         return 0
 
     if args.command is None:
