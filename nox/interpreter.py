@@ -705,6 +705,13 @@ class Interpreter:
                         "VM cannot execute this action (%s); falling back to AST",
                         exc,
                     )
+                except Exception as exc:
+                    line = getattr(program.statements[0], "line", None) if len(program.statements) == 1 else None
+                    stack = self._build_stack(line, None)
+                    wrapped = NoxRuntimeError(str(exc), line=line, stack=stack)
+                    wrapped.display_name = type(exc).__name__
+                    wrapped.original_exception = exc
+                    raise wrapped from None
                 else:
                     self.env.values.update(vm.globals)
                     if result is not None:

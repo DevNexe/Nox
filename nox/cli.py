@@ -919,11 +919,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         msg = str(exc)
         import re
         msg = re.sub(r"^\[Errno \d+\]\s*", "", msg)
-        _print_error("Permission Error", msg)
+        error_file = str(resolved_path) if resolved_path is not None else str(file_arg or "<module>")
+        _render_traceback_panel(error_file, None, None, [], None)
+        console.print()
+        _print_error("FileNotFoundError", msg)
         return 3
     except Exception as exc:
-        _print_error("Internal Error", str(exc))
-        return 1
+        error_file = str(resolved_path) if resolved_path is not None else str(file_arg or "<module>")
+        error_line = getattr(exc, "line", None)
+        snippet, _ = _format_code_snippet(error_file, error_line, context=3)
+        _render_traceback_panel(error_file, error_line, None, snippet, error_line)
+        console.print()
+        _print_error(getattr(exc, "display_name", type(exc).__name__), str(exc))
+        return 3
 
 
 
