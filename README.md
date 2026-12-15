@@ -4,7 +4,7 @@
 
 # Nox
 
-A Python-like scripting language for writing and running your own programs.
+A Python-like programming language for writing and running your own programs.
 
 Created by [@DevNexe](https://github.com/DevNexe).
 
@@ -23,7 +23,7 @@ Nox is available as a standalone app for Windows and Linux. These builds do not 
 
 The current release is an alpha version and is under active development.
 
-## Run your first script
+## Run your first code
 
 Create a file called `hello.nox` and add:
 
@@ -62,10 +62,10 @@ Type a Nox statement and press Enter to run it. On Windows, use `.\nox.exe` if t
 
 | Command | What it does |
 | --- | --- |
-| `nox hello.nox` | Run a Nox script |
+| `nox hello.nox` | Run a Nox code |
 | `nox` | Open the interactive prompt |
-| `nox fmt hello.nox` | Format a script |
-| `nox lint hello.nox` | Check a script |
+| `nox fmt hello.nox` | Format a code |
+| `nox lint hello.nox` | Check a code |
 | `nox profile hello.nox` | Show profiling information |
 
 On Windows, replace `nox` with `.\nox.exe` if needed.
