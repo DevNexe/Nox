@@ -2,19 +2,36 @@
 
 import subprocess
 import sys
-import os
 from pathlib import Path
 
 if sys.platform == "win32":
-    os.system("")
+    import ctypes
+    from ctypes import wintypes
 
-RESET  = "\033[0m"
-BOLD   = "\033[1m"
-GREEN  = "\033[32m"
-CYAN   = "\033[36m"
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+    _kernel32.GetStdHandle.restype = wintypes.HANDLE
+    _kernel32.GetConsoleMode.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _kernel32.GetConsoleMode.restype = wintypes.BOOL
+    _kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _kernel32.SetConsoleMode.restype = wintypes.BOOL
+
+    for _std_handle_id in (-11, -12):
+        _std_handle = _kernel32.GetStdHandle(_std_handle_id & 0xFFFFFFFF)
+        _console_mode = wintypes.DWORD()
+        if _kernel32.GetConsoleMode(_std_handle, ctypes.byref(_console_mode)):
+            _kernel32.SetConsoleMode(_std_handle, _console_mode.value | 0x0004)
+
+RESET = "\033[0m"
+BOLD = "\033[1m"
+GREEN = "\033[32m"
+CYAN = "\033[36m"
 YELLOW = "\033[33m"
-RED    = "\033[31m"
-DIM    = "\033[2m"
+RED = "\033[31m"
+DIM = "\033[2m"
 
 
 def c(color: str, text: str) -> str:
@@ -53,7 +70,9 @@ def success(msg: str):
 def run(cmd: list[str], silent: bool = False) -> int:
     if not silent:
         print(f"  {c(DIM, '$ ' + ' '.join(cmd))}")
-    result = subprocess.run(cmd, capture_output=silent)
+    result = subprocess.run(  # noqa: S603, RUF100 - run fixed setup/build tool commands
+        cmd, check=False, capture_output=silent
+    )
     return result.returncode
 
 
@@ -78,6 +97,7 @@ def check_venv() -> bool:
 
 
 # ── Commands ──────────────────────────────────────────────────────────────────
+
 
 def cmd_install():
     print()
@@ -119,7 +139,10 @@ def cmd_install():
 
     print()
     step(3, total, "Installing dependencies")
-    if run([get_venv_pip(), "install", "-r", "requirements.txt", "-q"], silent=True) != 0:
+    if (
+        run([get_venv_pip(), "install", "-r", "requirements.txt", "-q"], silent=True)
+        != 0
+    ):
         error("Failed to install dependencies")
         return
     success("Dependencies installed")
@@ -169,17 +192,25 @@ def cmd_build():
     step(2, total, "Compiling")
     print()
 
-    if run([
-        get_venv_python(), "-m", "nuitka",
+    build_command = [
+        get_venv_python(),
+        "-m",
+        "nuitka",
         "--onefile",
         "--include-package=nox",
         "--include-package=rich",
         "--nofollow-import-to=numba",
         "--include-data-files=nox/info.cfg=nox/info.cfg",
+        "--include-data-files=nox/icons/nox.png=nox/icons/nox.png",
+        "--include-data-files=nox/icons/noxc.png=nox/icons/noxc.png",
         "--output-filename=nox",
         "--python-flag=-m",
         "nox",
-    ]) != 0:
+    ]
+    if sys.platform == "win32":
+        build_command.append("--windows-icon-from-ico=nox/icon.ico")
+
+    if run(build_command) != 0:
         print()
         error("Build failed")
         return
@@ -199,7 +230,13 @@ def cmd_update():
         return
     print(c(BOLD, "  Updating dependencies..."))
     print()
-    if run([get_venv_pip(), "install", "--upgrade", "-r", "requirements.txt", "-q"], silent=True) != 0:
+    if (
+        run(
+            [get_venv_pip(), "install", "--upgrade", "-r", "requirements.txt", "-q"],
+            silent=True,
+        )
+        != 0
+    ):
         error("Update failed")
         return
     success("All packages updated")
@@ -207,6 +244,7 @@ def cmd_update():
 
 
 # ── Menu ──────────────────────────────────────────────────────────────────────
+
 
 def menu():
     banner()
@@ -252,6 +290,7 @@ def menu():
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
+
 def main():
     if len(sys.argv) > 1:
         cmd = sys.argv[1].lower()
@@ -265,7 +304,7 @@ def main():
             cmd_update()
         else:
             error(f"Unknown command: '{cmd}'")
-            print(f"  Run without arguments for interactive menu")
+            print("  Run without arguments for interactive menu")
             sys.exit(1)
     else:
         menu()

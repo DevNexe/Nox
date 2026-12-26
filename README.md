@@ -1,94 +1,289 @@
 <div align="center">
 
-<img src="nox/icon.ico" alt="Nox logo" width="100" />
+<img src="nox/icon.ico" alt="Nox Logo" width="120" />
 
 # Nox
 
-A Python-like programming language for writing and running your own programs.
+**A clean, expressive scripting language — built from scratch.**
 
-Created by [@DevNexe](https://github.com/DevNexe).
-
-[![Latest release](https://img.shields.io/github/v/release/devnexe/nox?label=latest%20release)](https://github.com/devnexe/nox/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.12%2B-blue)](https://python.org)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-blue)](#)
 
 </div>
 
-## Download Nox
+---
 
-Nox is available as a standalone app for Windows and Linux. These builds do not require Python.
+## What is Nox?
 
-- [Download for Windows](https://github.com/devnexe/nox/releases/latest/download/nox_windows.zip)
-- [Download for Linux](https://github.com/devnexe/nox/releases/latest/download/nox_linux.tar.gz)
-- [See all releases](https://github.com/devnexe/nox/releases)
+Nox is a Python-like scripting language with its own parser, interpreter, bytecode compiler, and virtual machine.
 
-The current release is an alpha version and is under active development.
+## Requirements
 
-## Run your first code
+- Python 3.12+ (if building/running from source)
+- Windows or Linux
 
-Create a file called `hello.nox` and add:
+## Quick Start
+
+Choose one of two ways to use Nox: **Standalone Executable** (no Python required) or **From Source**.
+
+### Option A: Standalone Executable (Recommended for users)
+
+Download the prebuilt binary (`nox.exe` on Windows, `nox` on Linux) and run it directly:
+
+```bash
+nox hello.nox
+```
+
+> **Note:** The standalone release contains only the Nox runtime. Libraries like `NoxDocs` are installed separately.
+
+### Option B: From Source (Recommended for developers)
+
+1. Clone the repository and run setup:
+   ```bash
+   git clone https://github.com/devnexe/nox
+   cd nox
+   python setup.py
+   ```
+   *The setup script creates a `.venv` and installs required dependencies.*
+
+2. Activate the virtual environment:
+   - **Windows (PowerShell):** `.venv\Scripts\Activate.ps1`
+   - **Windows (CMD):** `.venv\Scripts\Activate.bat`
+   - **Linux:** `source .venv/bin/activate`
+
+3. Run Nox via Python:
+   ```bash
+   python -m nox hello.nox
+   ```
+
+---
+
+## Usage
+
+> Replace `nox` with `python -m nox` if running from source without an active alias/binary.
+
+### Run Your First Script
+
+1. Create a file named `hello.nox`:
+   ```nox
+   name = input("What's your name? ")
+   display("Hello, " + name)
+   ```
+
+2. Execute the script:
+   ```bash
+   nox hello.nox
+   ```
+
+3. Launch the REPL (Interactive Mode):
+   ```bash
+   nox
+   ```
+
+### Running a Project Directory
+
+Run a directory directly:
+```bash
+nox my_project
+```
+Nox automatically looks for an entry point in this order: `__main__.nox` → `main.nox` → `app.nox`.
+
+### Command Line Reference
+
+| Command | Description |
+| :--- | :--- |
+| `nox script.nox` | Execute a script |
+| `nox` | Launch the REPL |
+| `nox dump file.noxc` | Save bytecode instructions to `file.noxc.dump` |
+| `nox profile script.nox` | Profile script performance |
+| `nox fmt script.nox` | Format script source code |
+| `nox lint script.nox` | Run linter on script |
+| `nox test` | Run test suite |
+| `nox package list` | List installed packages |
+| `nox package install` | Install dependencies from `nox.toml` |
+| `nox package install <pkg>`| Install a specific package |
+| `nox init [directory]` | Create a project with `main.nox` and `nox.toml` |
+| `nox upgrade` | Update the standalone executable from GitHub releases |
+| `nox uninstall` | Remove this standalone executable and its registration |
+| `nox --version` | Show version, build type, platform and executable path |
+| `nox info` | Show runtime, library and project cache locations |
+| `nox clean [directory]` | Remove `__noxcache__` directories recursively |
+| `nox packages update all` | Update all installed libraries |
+| `nox packages update <name>` | Update one installed library |
+
+`package` and `packages` are interchangeable. Use `nox clean --dry-run`
+to preview cache removal. The default directory is the current directory.
+
+Library updates download the repository's current `main` or `master` branch.
+An explicitly selected tag or branch is retained during updates.
+Install directly from GitHub archives without Git using
+`nox packages install NoxWeb@1.2.0`, `NoxWeb@v1.2.0`,
+`NoxWeb@main`, or `NoxWeb@latest` for the first tag listed on GitHub.
+If no tags are listed, `@latest` falls back to `main` or `master`.
+Full repository names such as `owner/NoxWeb@1.2.0` are also supported.
+The same notation works in `nox.toml` dependencies.
+New installations record their repository in `.nox-origin`. Older installations
+can use a GitHub `homepage` in `.nxinfo` or specify the repository once with
+`nox packages update <name> --source owner/repo`. Failed updates preserve the
+previous library. Updates replace local changes in the library directory.
+
+### Project and runtime management
+
+```bash
+nox init my-app --name my-app
+nox upgrade --check
+nox upgrade --prerelease
+nox uninstall
+```
+
+`init` defaults to the current directory and refuses to overwrite existing
+`main.nox` or `nox.toml` files. `upgrade` selects stable releases by default.
+Use `--prerelease` to include prereleases and `--yes` to confirm an update
+without a prompt. Updates use the Windows and Linux release archives from
+`devnexe/nox`. Restart Nox after updating.
+
+`uninstall --yes` skips the confirmation prompt. Uninstall removes the current
+standalone executable and its own PATH and file associations. Projects and
+installed libraries are preserved. Removing a system PATH entry on Windows
+requires administrator permissions. Source checkouts should be managed through
+their original installation method.
+
+### Running External Commands
+
+Nox scripts can start a program directly with `process.run`, passing the
+executable and each argument separately:
 
 ```nox
-name = input("What's your name? ")
-display("Hello, " + name)
+proc = process.run("git", "status", "--short")
+proc.wait()
+display(proc.output())
 ```
 
-Open a terminal in the folder where you saved the file, then run Nox.
+Use `process.shell` only when shell features such as pipes or redirection are
+needed:
 
-**Windows (PowerShell):**
-
-```powershell
-.\nox.exe hello.nox
+```nox
+proc = process.shell("echo hello | findstr hello")
+proc.wait()
+display(proc.output())
 ```
 
-**Linux:**
+`process.shell` executes its command through the operating system's shell. Do
+not insert untrusted input into its command string. For commands built from
+external values, prefer `process.run` and pass those values as separate
+arguments.
 
+---
+
+## Project Configuration
+
+Create a `nox.toml` file in your project root:
+
+```toml
+[project]
+name = "my-app"
+version = "0.1.0"
+
+[dependencies]
+# NoxWeb = "devnexe-alt/NoxWeb"
+```
+
+Install configured dependencies:
 ```bash
-./nox hello.nox
+nox package install
 ```
 
-The program asks for your name and prints a greeting.
+### Library Commands (`.nxinfo`)
 
-## Interactive mode
+Libraries can expose custom CLI commands using a `.nxinfo` manifest:
 
-Start Nox without a filename to open the interactive prompt:
-
-```bash
-nox
+```ini
+name = NoxDocs
+entry = main.nox
+command = docs
 ```
 
-Type a Nox statement and press Enter to run it. On Windows, use `.\nox.exe` if the current folder is not in your PATH.
-
-## Useful commands
-
-| Command | What it does |
-| --- | --- |
-| `nox hello.nox` | Run a Nox code |
-| `nox` | Open the interactive prompt |
-| `nox fmt hello.nox` | Format a code |
-| `nox lint hello.nox` | Check a code |
-| `nox profile hello.nox` | Show profiling information |
-
-On Windows, replace `nox` with `.\nox.exe` if needed.
-
-## Documentation
-
-Install the documentation package and start its local guide:
-
+Once installed, invoke the library command directly:
 ```bash
-nox package install NoxDocs
 nox docs
 ```
 
-Then open [http://127.0.0.1:8080](http://127.0.0.1:8080) in your browser. The guide covers syntax, functions, control flow, and the standard library.
+Arguments passed after the command are available inside the script via the `argv` list:
+```nox
+if len(argv) > 0:
+    display(argv[0])
+```
 
-More Nox libraries are available from [devnexe-alt on GitHub](https://github.com/devnexe-alt).
+---
 
-## Need help?
+## Bytecode Cache
 
-- Browse the [Nox repository](https://github.com/devnexe/nox)
-- Visit [@DevNexe's GitHub profile](https://github.com/DevNexe)
-- Report a problem or ask a question in [Issues](https://github.com/devnexe/nox/issues)
+Nox automatically compiles scripts and caches bytecode alongside source files:
+
+```text
+project/
+├── app.nox
+└── __noxcache__/
+    ├── app.noxc
+    └── app.noxc.sha256
+```
+
+*The cache is managed internally and does not require manual intervention.*
+
+## File Associations
+
+The standalone Nox executable registers `.nox` source files and `.noxc` bytecode files for the current user on its first launch. Each type uses its own Nox icon. Windows file registrations are stored under the current user's registry hive; Linux uses per-user desktop and MIME settings.
+
+Standalone builds also register their directory in the user's PATH. When an older
+Nox is found in PATH, its directory is removed from PATH and the new directory
+is registered. Nox-owned file associations are updated when they point to an
+older Nox executable. Associations belonging to other applications are preserved.
+Newer or unrecognized programs named `nox` are left in place.
+
+On Windows, removing an older entry from the system PATH requires administrator
+permissions. If those permissions are unavailable, the system entry remains.
+Open a new terminal to pick up PATH changes. On Linux, Nox maintains a section
+in `~/.profile`, which is read by login shells. Other shell configurations may
+need to source that file.
+
+Windows may keep an existing protected default-app choice. If double-clicking a Nox file still opens another application, choose Nox once through **Open with** or **Default apps**.
+
+---
+
+## Documentation
+
+Full documentation is distributed as the `NoxDocs` package.
+
+1. Install the documentation package:
+   ```bash
+   nox package install NoxDocs
+   ```
+   *(For compiled binaries, `NoxDocs` must be installed in the same directory as the executable).*
+
+2. Launch the documentation server:
+   ```bash
+   nox docs
+   ```
+
+3. Open **http://127.0.0.1:8080** in your browser to access guides on:
+   - Getting Started & Syntax
+   - Types & Functions
+   - Control Flow
+   - Standard Library & NoxWeb
+
+---
+
+## Libraries
+
+> 📦 Official Nox libraries (NoxWeb, NoxDocs, etc.) are published at **[github.com/devnexe-alt](https://github.com/devnexe-alt)**.
+
+---
+
+## Project Status
+
+Nox is under active development. The runtime utilizes both an AST interpreter and a bytecode Virtual Machine (VM). Advanced constructs may temporarily fall back to the AST interpreter.
 
 ## License
 
-Nox is distributed under the MIT License. See [LICENSE](LICENSE).
+Distributed under the MIT License. See [`LICENSE`](LICENSE) for details.

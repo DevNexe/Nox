@@ -1,6 +1,7 @@
 import subprocess
 import threading
 
+
 class NoxProcess:
     def __init__(self, proc: subprocess.Popen):
         self._proc = proc
@@ -48,7 +49,7 @@ class NoxProcess:
 
 def _make_process_module():
     def run(cmd, *args):
-        proc = subprocess.Popen(
+        proc = subprocess.Popen(  # noqa: S603, RUF100 - intentional Nox process API
             [cmd, *args],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -57,7 +58,7 @@ def _make_process_module():
         return NoxProcess(proc)
 
     def shell(cmd):
-        proc = subprocess.Popen(
+        proc = subprocess.Popen(  # noqa: S602, RUF100 - intentional shell API, documented in README
             cmd,
             shell=True,
             stdout=subprocess.PIPE,

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import re
-import sys
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -61,14 +61,12 @@ def _install_hint() -> str:
             "Install a C/C++ compiler:\n"
             "  Visual Studio 2022: https://visualstudio.microsoft.com\n"
             "  MinGW-w64:          https://www.mingw-w64.org\n"
-            "  MSYS2:              https://www.msys2.org  (then: pacman -S mingw-w64-x86_64-gcc)\n"
+            "  MSYS2:              https://www.msys2.org  "
+            "(then: pacman -S mingw-w64-x86_64-gcc)\n"
             "  LLVM/Clang:         https://releases.llvm.org"
         )
     elif sys.platform == "darwin":
-        return (
-            "Install Xcode Command Line Tools:\n"
-            "  xcode-select --install"
-        )
+        return "Install Xcode Command Line Tools:\n  xcode-select --install"
     else:
         return (
             "Install a C/C++ compiler:\n"
@@ -92,17 +90,19 @@ def _make_output_path(source: Path, output_path: str | None) -> Path:
 def _patch_exports(source: Path) -> Path:
     text = source.read_text(encoding="utf-8")
     patched = re.sub(
-        r'^(?!__declspec)([a-zA-Z_][\w\s\*]+)\s+(\w+)\s*\(([^;{]*)\)\s*\{',
-        r'__declspec(dllexport) \1 \2(\3) {',
+        r"^(?!__declspec)([a-zA-Z_][\w\s\*]+)\s+(\w+)\s*\(([^;{]*)\)\s*\{",
+        r"__declspec(dllexport) \1 \2(\3) {",
         text,
-        flags=re.MULTILINE
+        flags=re.MULTILINE,
     )
     tmp = source.parent / (source.stem + "_nox_tmp.c")
     tmp.write_text(patched, encoding="utf-8")
     return tmp
 
 
-def compile_source(source_path: str, output_path: str | None = None, is_cpp: bool = False) -> str:
+def compile_source(
+    source_path: str, output_path: str | None = None, is_cpp: bool = False
+) -> str:
     source = Path(source_path).resolve()
     if not source.exists():
         raise FileNotFoundError(f"Source file not found: {source_path}")
@@ -131,7 +131,9 @@ def compile_source(source_path: str, output_path: str | None = None, is_cpp: boo
             if sys.platform != "win32":
                 flags.append("-fPIC")
 
-        result = subprocess.run(flags, capture_output=True, text=True)
+        result = subprocess.run(  # noqa: S603, RUF100 - invoke the selected C/C++ compiler
+            flags, check=False, capture_output=True, text=True
+        )
         if result.returncode != 0:
             raise RuntimeError(f"Compilation failed:\n{result.stderr or result.stdout}")
 

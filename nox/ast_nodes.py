@@ -1,12 +1,12 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Any
+from typing import Any
 
 
 @dataclass
 class Program:
-    statements: List[Stmt]
+    statements: list[Stmt]
 
 
 class Stmt:
@@ -34,43 +34,43 @@ class ConstDef(Stmt):
 
 @dataclass
 class AssignUnpack(Stmt):
-    names: List[str]
+    names: list[str]
     value: Expr
-    star_name: Optional[str] = None
-    star_index: Optional[int] = None
+    star_name: str | None = None
+    star_index: int | None = None
 
 
 @dataclass
 class ScopeDecl(Stmt):
     kind: str
-    names: List[str]
+    names: list[str]
 
 
 @dataclass
 class Raise(Stmt):
-    value: Optional[Expr]
+    value: Expr | None
 
 
 @dataclass
 class YieldStmt(Stmt):
-    value: Optional[Expr]
+    value: Expr | None
 
 
 @dataclass
 class Assert(Stmt):
     condition: Expr
-    message: Optional[Expr] = None
+    message: Expr | None = None
 
 
 @dataclass
 class EnumDef(Stmt):
     name: str
-    members: List[tuple[str, Optional[Expr]]]
+    members: list[tuple[str, Expr | None]]
 
 
 @dataclass
 class Print(Stmt):
-    values: List[Expr]
+    values: list[Expr]
 
 
 @dataclass
@@ -81,46 +81,46 @@ class ExprStmt(Stmt):
 @dataclass
 class If(Stmt):
     condition: Expr
-    then_body: List[Stmt]
-    elif_parts: List[tuple[Expr, List[Stmt]]]
-    else_body: Optional[List[Stmt]]
+    then_body: list[Stmt]
+    elif_parts: list[tuple[Expr, list[Stmt]]]
+    else_body: list[Stmt] | None
 
 
 @dataclass
 class While(Stmt):
     condition: Expr
-    body: List[Stmt]
-    else_body: Optional[List[Stmt]] = None
+    body: list[Stmt]
+    else_body: list[Stmt] | None = None
 
 
 @dataclass
 class For(Stmt):
     name: str
     iterable: Expr
-    body: List[Stmt]
-    else_body: Optional[List[Stmt]] = None
-    names: Optional[List[str]] = None
+    body: list[Stmt]
+    else_body: list[Stmt] | None = None
+    names: list[str] | None = None
 
 
 @dataclass
 class Match(Stmt):
     value: Expr
-    cases: List[tuple[List[Expr], List[Stmt]]]
-    otherwise: Optional[List[Stmt]]
+    cases: list[tuple[list[Expr], list[Stmt]]]
+    otherwise: list[Stmt] | None
 
 
 @dataclass
 class Return(Stmt):
-    value: Optional[Expr]
+    value: Expr | None
 
 
 @dataclass
 class Define(Stmt):
     name: str
-    params: List["Param"]
-    body: List[Stmt]
+    params: list[Param]
+    body: list[Stmt]
     is_async: bool = False
-    decorators: Optional[List["Expr"]] = None
+    decorators: list[Expr] | None = None
 
 
 @dataclass
@@ -148,24 +148,24 @@ class AssignIndex(Stmt):
 @dataclass
 class RepeatTimes(Stmt):
     count: Expr
-    body: List[Stmt]
-    else_body: Optional[List[Stmt]] = None
+    body: list[Stmt]
+    else_body: list[Stmt] | None = None
 
 
 @dataclass
 class Try(Stmt):
-    try_body: List[Stmt]
-    except_body: Optional[List[tuple[Optional[Expr], Optional[str], List[Stmt]]]]
-    finally_body: Optional[List[Stmt]]
+    try_body: list[Stmt]
+    except_body: list[tuple[Expr | None, str | None, list[Stmt]]] | None
+    finally_body: list[Stmt] | None
 
 
 @dataclass
 class ClassDef(Stmt):
     name: str
-    methods: List[Define]
-    parent: Optional[str] = None
-    parents: Optional[List[str]] = None
-    traits: List[str] = None
+    methods: list[Define]
+    parent: str | None = None
+    parents: list[str] | None = None
+    traits: list[str] = None
 
 
 @dataclass
@@ -177,20 +177,20 @@ class AssignAttr(Stmt):
 
 @dataclass
 class ImportModule(Stmt):
-    module: List[str]
-    alias: Optional[str]
+    module: list[str]
+    alias: str | None
 
 
 @dataclass
 class ImportFrom(Stmt):
-    module: List[str]
-    names: List[tuple[str, Optional[str]]]
+    module: list[str]
+    names: list[tuple[str, str | None]]
 
 
 @dataclass
 class TraitDef(Stmt):
     name: str
-    methods: List[str]
+    methods: list[str]
 
 
 @dataclass
@@ -201,15 +201,15 @@ class Implement(Stmt):
 @dataclass
 class StructDef(Stmt):
     name: str
-    fields: List[str]
+    fields: list[str]
 
 
 @dataclass
 class With(Stmt):
     expr: Expr
     name: str
-    body: List[Stmt]
-    items: Optional[List[tuple[Expr, str]]] = None
+    body: list[Stmt]
+    items: list[tuple[Expr, str]] | None = None
     is_async: bool = False
 
 
@@ -250,10 +250,10 @@ class Var(Expr):
 @dataclass
 class Call(Expr):
     callee: Expr
-    args: List[Expr]
-    keywords: List[tuple[str, Expr]] = None
-    star_args: List[Expr] = None
-    star_kwargs: List[Expr] = None
+    args: list[Expr]
+    keywords: list[tuple[str, Expr]] = None
+    star_args: list[Expr] = None
+    star_kwargs: list[Expr] = None
 
 
 @dataclass
@@ -264,8 +264,8 @@ class NamedExpr(Expr):
 
 @dataclass
 class CompareChain(Expr):
-    operands: List[Expr]
-    operators: List[str]
+    operands: list[Expr]
+    operators: list[str]
 
 
 @dataclass
@@ -278,13 +278,13 @@ class Starred(Expr):
 class Comprehension(Expr):
     kind: str
     value: Expr
-    key: Optional[Expr]
-    clauses: List[tuple[str, Expr, List[Expr], bool]]
+    key: Expr | None
+    clauses: list[tuple[str, Expr, list[Expr], bool]]
 
 
 @dataclass
 class ListLiteral(Expr):
-    items: List[Expr]
+    items: list[Expr]
 
 
 @dataclass
@@ -296,35 +296,35 @@ class Index(Expr):
 @dataclass
 class Slice(Expr):
     target: Expr
-    start: Optional[Expr]
-    stop: Optional[Expr]
-    step: Optional[Expr] = None
+    start: Expr | None
+    stop: Expr | None
+    step: Expr | None = None
 
 
 @dataclass
 class DictLiteral(Expr):
-    items: List[tuple[Expr, Expr]]
+    items: list[tuple[Expr, Expr]]
 
 
 @dataclass
 class SetLiteral(Expr):
-    items: List[Expr]
+    items: list[Expr]
 
 
 @dataclass
 class TupleLiteral(Expr):
-    items: List[Expr]
+    items: list[Expr]
 
 
 @dataclass
 class Lambda(Expr):
-    params: List["Param"]
+    params: list[Param]
     body: Expr
 
 
 @dataclass
 class FString(Expr):
-    parts: List[Any]
+    parts: list[Any]
 
 
 @dataclass
@@ -335,9 +335,9 @@ class Await(Expr):
 @dataclass
 class Param:
     name: str
-    default: Optional[Expr] = None
+    default: Expr | None = None
     is_vararg: bool = False
-    annotation: Optional[str] = None
+    annotation: str | None = None
     is_kwarg: bool = False
     is_kwonly: bool = False
 
@@ -351,4 +351,4 @@ class GetAttr(Expr):
 @dataclass
 class StructInit(Expr):
     name: str
-    fields: List[tuple[str, Expr]]
+    fields: list[tuple[str, Expr]]

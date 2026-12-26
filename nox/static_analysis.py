@@ -5,16 +5,68 @@ from typing import Any
 
 from .ast_nodes import Program, Var
 
-
 BUILTIN_NAMES = {
-    "input", "argv", "len", "length", "type", "istype", "sort", "sum", "enum",
-    "min", "max", "round", "int", "float", "str", "bool", "list", "dict",
-    "set", "tuple", "Exception", "ValueError", "TypeError", "RuntimeError",
-    "IndexError", "KeyError", "ZeroDivisionError", "FileNotFoundError", "range",
-    "any", "all", "enumerate", "zip", "sleep", "open", "create_task", "gather",
-    "run_async", "none", "parent", "math", "string", "time", "json", "fs", "os",
-    "random", "datetime", "path", "http", "async", "Async", "asyncio", "asyncIO",
-    "threads", "Threads", "threading", "process", "compiler", "clib", "collections",
+    "input",
+    "argv",
+    "len",
+    "length",
+    "type",
+    "istype",
+    "sort",
+    "sum",
+    "enum",
+    "min",
+    "max",
+    "round",
+    "int",
+    "float",
+    "str",
+    "bool",
+    "list",
+    "dict",
+    "set",
+    "tuple",
+    "Exception",
+    "ValueError",
+    "TypeError",
+    "RuntimeError",
+    "IndexError",
+    "KeyError",
+    "ZeroDivisionError",
+    "FileNotFoundError",
+    "range",
+    "any",
+    "all",
+    "enumerate",
+    "zip",
+    "sleep",
+    "open",
+    "create_task",
+    "gather",
+    "run_async",
+    "none",
+    "parent",
+    "math",
+    "string",
+    "time",
+    "json",
+    "fs",
+    "os",
+    "random",
+    "datetime",
+    "path",
+    "http",
+    "async",
+    "Async",
+    "asyncio",
+    "asyncIO",
+    "threads",
+    "Threads",
+    "threading",
+    "process",
+    "compiler",
+    "clib",
+    "collections",
     "regex",
 }
 
@@ -62,7 +114,9 @@ def undefined_names(program: Program) -> list[tuple[str, int | None]]:
         elif kind == "NamedExpr":
             definitions.add(value.name)
         elif kind == "With":
-            definitions.update(name for _, name in (value.items or [(value.expr, value.name)]))
+            definitions.update(
+                name for _, name in (value.items or [(value.expr, value.name)])
+            )
         elif kind == "Try":
             definitions.update(name for _, name, _ in (value.except_body or []) if name)
         elif kind == "Param":
@@ -72,7 +126,9 @@ def undefined_names(program: Program) -> list[tuple[str, int | None]]:
         elif kind == "StructInit":
             references.append((value.name, getattr(value, "line", None)))
         elif kind == "ScopeDecl":
-            references.extend((name, getattr(value, "line", None)) for name in value.names)
+            references.extend(
+                (name, getattr(value, "line", None)) for name in value.names
+            )
 
         for field in fields(value):
             visit(getattr(value, field.name))

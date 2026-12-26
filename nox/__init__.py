@@ -1,8 +1,8 @@
-﻿"""Nox package."""
+"""Nox package."""
 
 from pathlib import Path
 
-__all__ = ["lexer", "parser", "interpreter", "ast_nodes", "bytecode"]
+__all__ = ["ast_nodes", "bytecode", "interpreter", "lexer", "parser"]
 
 
 def _read_version() -> str:
@@ -10,7 +10,7 @@ def _read_version() -> str:
     try:
         for raw in info_path.read_text(encoding="utf-8").splitlines():
             line = raw.strip()
-            if not line or line.startswith("#") or line.startswith(";"):
+            if not line or line.startswith(("#", ";")):
                 continue
             if "=" in line:
                 key, value = line.split("=", 1)

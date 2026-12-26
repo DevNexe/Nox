@@ -1,18 +1,98 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, is_dataclass
-from types import SimpleNamespace
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Callable
-import os
-import threading
-import urllib.request
-import urllib.error
-import sys
-import urllib.parse
 import json
-import ssl as _ssl
 import logging
+import os
+import ssl as _ssl
+import sys
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass, fields, is_dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from .ast_nodes import (
+    Assert,
+    Assign,
+    AssignAttr,
+    AssignIndex,
+    AssignUnpack,
+    Await,
+    Binary,
+    Break,
+    Call,
+    ClassDef,
+    CompareChain,
+    CompoundAssign,
+    Comprehension,
+    ConstDef,
+    Continue,
+    Define,
+    DictLiteral,
+    EnumDef,
+    Expr,
+    ExprStmt,
+    For,
+    FString,
+    GetAttr,
+    If,
+    ImportFrom,
+    ImportModule,
+    Index,
+    Lambda,
+    ListLiteral,
+    Literal,
+    Match,
+    NamedExpr,
+    Param,
+    Pass,
+    Print,
+    Program,
+    Raise,
+    RepeatTimes,
+    Return,
+    ScopeDecl,
+    SetLiteral,
+    Slice,
+    Stmt,
+    StructDef,
+    StructInit,
+    Ternary,
+    TraitDef,
+    Try,
+    TupleLiteral,
+    Unary,
+    Var,
+    While,
+    With,
+    YieldStmt,
+)
+from .bytecode import (
+    BytecodeCompiler,
+    BytecodeFunction,
+    UnsupportedBytecodeError,
+    VirtualMachine,
+)
+from .debug import CORE_LEVEL
+from .errors import (
+    NoxFileNotFoundError,
+    NoxImportError,
+    NoxIndexError,
+    NoxNameError,
+    NoxRuntimeError,
+    NoxSyntaxError,
+    NoxTypeError,
+    NoxZeroDivisionError,
+    StackFrame,
+)
+from .jit import NUMBA_AVAILABLE, jit  # noqa: F401 - public compatibility export
+
+_vm_logger = logging.getLogger("nox.vm")
+
 _ssl_ctx = _ssl.create_default_context()
 _ssl_ctx.check_hostname = False
 _ssl_ctx.verify_mode = _ssl.CERT_NONE
@@ -33,82 +113,6 @@ def _walk_stmt(node: Any):
                                 yield from _walk_stmt(part)
             elif is_dataclass(value):
                 yield from _walk_stmt(value)
-
-from .ast_nodes import (
-    Assign,
-    CompoundAssign,
-    ConstDef,
-    AssignUnpack,
-    Assert,
-    AssignIndex,
-    AssignAttr,
-    Binary,
-    Break,
-    Call,
-    ClassDef,
-    TraitDef,
-    Implement,
-    StructDef,
-    With,
-    Continue,
-    Pass,
-    Define,
-    Param,
-    Expr,
-    ExprStmt,
-    FString,
-    EnumDef,
-    For,
-    GetAttr,
-    If,
-    ImportFrom,
-    ImportModule,
-    Index,
-    Slice,
-    ListLiteral,
-    DictLiteral,
-    SetLiteral,
-    TupleLiteral,
-    Lambda,
-    Await,
-    Literal,
-    Match,
-    Print,
-    Program,
-    RepeatTimes,
-    Return,
-    Try,
-    Stmt,
-    Unary,
-    Var,
-    While,
-    StructInit,
-    ExprStmt,
-    Ternary,
-    NamedExpr,
-    CompareChain,
-    Starred,
-    ScopeDecl,
-    Raise,
-    YieldStmt,
-    Comprehension,
-)
-from .errors import (
-    NoxRuntimeError,
-    NoxNameError,
-    NoxTypeError,
-    NoxIndexError,
-    NoxZeroDivisionError,
-    NoxImportError,
-    NoxFileNotFoundError,
-    NoxSyntaxError,
-    StackFrame,
-)
-from .jit import jit, NUMBA_AVAILABLE
-from .bytecode import BytecodeCompiler, BytecodeFunction, UnsupportedBytecodeError, VirtualMachine
-from .debug import CORE_LEVEL
-
-_vm_logger = logging.getLogger("nox.vm")
 
 
 @jit
@@ -190,7 +194,7 @@ def _read_simple_config(path: Path) -> dict[str, str]:
     try:
         for raw in path.read_text(encoding="utf-8").splitlines():
             line = _strip_inline_comment(raw).strip()
-            if not line or line.startswith("#") or line.startswith(";"):
+            if not line or line.startswith(("#", ";")):
                 continue
             if "=" in line:
                 key, value = line.split("=", 1)
@@ -203,10 +207,11 @@ def _read_simple_config(path: Path) -> dict[str, str]:
         pass
     return data
 
+
 @dataclass
 class Environment:
-    values: Dict[str, Any]
-    parent: Optional["Environment"] = None
+    values: dict[str, Any]
+    parent: Environment | None = None
     global_names: set[str] = None
     nonlocal_names: set[str] = None
 
@@ -249,24 +254,33 @@ class Environment:
 @dataclass
 class Function:
     name: str
-    params: List[Param]
-    body: List[Stmt]
+    params: list[Param]
+    body: list[Stmt]
     closure: Environment
     is_async: bool = False
-    file: Optional[str] = None
-    line: Optional[int] = None
-    column: Optional[int] = None
-    owner_class: Optional["Class"] = None
+    file: str | None = None
+    line: int | None = None
+    column: int | None = None
+    owner_class: Class | None = None
 
-    def call(self, interpreter: "Interpreter", args: List[Any], kwargs: Dict[str, Any] | None = None) -> Any:
+    def call(
+        self,
+        interpreter: Interpreter,
+        args: list[Any],
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
         local = Environment(values={}, parent=self.closure)
         bound = interpreter._bind_args(self.params, args, local, kwargs or {})
         for name, value in bound.items():
             local.set(name, value)
-        is_generator = any(isinstance(node, YieldStmt) for stmt in self.body for node in _walk_stmt(stmt))
+        is_generator = any(
+            isinstance(node, YieldStmt)
+            for stmt in self.body
+            for node in _walk_stmt(stmt)
+        )
         if is_generator:
             previous = interpreter._yield_collector
-            collector: List[Any] = []
+            collector: list[Any] = []
             interpreter._yield_collector = collector
             try:
                 interpreter._exec_function_body(self.body, local)
@@ -282,12 +296,17 @@ class Function:
 @dataclass
 class Class:
     name: str
-    methods: Dict[str, Function]
-    parent: Optional["Class"] = None
-    parents: List["Class"] = None
-    traits: List[str] = None
+    methods: dict[str, Function]
+    parent: Class | None = None
+    parents: list[Class] = None
+    traits: list[str] = None
 
-    def call(self, interpreter: "Interpreter", args: List[Any], kwargs: Dict[str, Any] | None = None) -> Any:
+    def call(
+        self,
+        interpreter: Interpreter,
+        args: list[Any],
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
         instance = Instance(self)
         init = self.get_method("__init__") or self.get_method("init")
         if init is not None:
@@ -297,7 +316,7 @@ class Class:
             raise RuntimeError(f"Class '{self.name}' does not take arguments")
         return instance
 
-    def get_method(self, name: str) -> Optional[Function]:
+    def get_method(self, name: str) -> Function | None:
         if name in self.methods:
             return self.methods[name]
         parents = self.parents or ([self.parent] if self.parent is not None else [])
@@ -311,7 +330,7 @@ class Class:
 @dataclass
 class Instance:
     klass: Class
-    fields: Dict[str, Any] = None
+    fields: dict[str, Any] = None
 
     def __post_init__(self) -> None:
         if self.fields is None:
@@ -334,9 +353,19 @@ class BoundMethod:
     function: Function
     instance: Instance
 
-    def call(self, interpreter: "Interpreter", args: List[Any], kwargs: Dict[str, Any] | None = None) -> Any:
-        return interpreter._call_function(self.function, [self.instance] + args, self.function, kwargs,
-                                          method_owner=self.function.owner_class)
+    def call(
+        self,
+        interpreter: Interpreter,
+        args: list[Any],
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        return interpreter._call_function(
+            self.function,
+            [self.instance] + args,
+            self.function,
+            kwargs,
+            method_owner=self.function.owner_class,
+        )
 
 
 @dataclass
@@ -354,7 +383,7 @@ class ParentProxy:
 @dataclass
 class Trait:
     name: str
-    methods: List[str]
+    methods: list[str]
 
 
 @dataclass
@@ -366,12 +395,12 @@ class Task:
     def __init__(self, worker: Callable[[], Any]) -> None:
         self._done = threading.Event()
         self._result: Any = None
-        self._error: Optional[BaseException] = None
+        self._error: BaseException | None = None
 
         def _run() -> None:
             try:
                 self._result = worker()
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - runtime boundary preserves failures for the caller
                 self._error = exc
             finally:
                 self._done.set()
@@ -382,7 +411,7 @@ class Task:
     def done(self) -> bool:
         return self._done.is_set()
 
-    def result(self, timeout_ms: Optional[int] = None) -> Any:
+    def result(self, timeout_ms: int | None = None) -> Any:
         timeout = None if timeout_ms is None else timeout_ms / 1000.0
         finished = self._done.wait(timeout)
         if not finished:
@@ -395,17 +424,17 @@ class Task:
 class ThreadWrapper:
     def __init__(self, target: Callable[..., Any], *args: Any) -> None:
         if not callable(target):
-            raise RuntimeError("Thread target must be callable")
+            raise TypeError("Thread target must be callable")
         self._target = lambda: target(*args)
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._started = False
         self._result: Any = None
-        self._error: Optional[BaseException] = None
+        self._error: BaseException | None = None
 
     def _run(self) -> None:
         try:
             self._result = self._target()
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - runtime boundary preserves failures for the caller
             self._error = exc
 
     def start(self) -> None:
@@ -414,7 +443,7 @@ class ThreadWrapper:
         self._thread.start()
         self._started = True
 
-    def join(self, timeout_ms: Optional[int] = None) -> Any:
+    def join(self, timeout_ms: int | None = None) -> Any:
         timeout = None if timeout_ms is None else timeout_ms / 1000.0
         self._thread.join(timeout)
         if self._thread.is_alive():
@@ -431,7 +460,7 @@ class LockWrapper:
     def __init__(self) -> None:
         self._lock = threading.Lock()
 
-    def acquire(self, blocking: bool = True, timeout_ms: Optional[int] = None) -> bool:
+    def acquire(self, blocking: bool = True, timeout_ms: int | None = None) -> bool:
         if timeout_ms is not None:
             timeout = timeout_ms / 1000.0
             return self._lock.acquire(blocking, timeout)
@@ -444,9 +473,9 @@ class LockWrapper:
 @dataclass
 class StructType:
     name: str
-    fields: List[str]
+    fields: list[str]
 
-    def call(self, interpreter: "Interpreter", args: List[Any]) -> Any:
+    def call(self, interpreter: Interpreter, args: list[Any]) -> Any:
         if args:
             raise RuntimeError("Struct constructor does not take positional args")
         return StructInstance(self)
@@ -455,7 +484,7 @@ class StructType:
 @dataclass
 class StructInstance:
     struct: StructType
-    fields: Dict[str, Any] = None
+    fields: dict[str, Any] = None
 
     def __post_init__(self) -> None:
         if self.fields is None:
@@ -475,7 +504,7 @@ class StructInstance:
 @dataclass
 class Module:
     name: str
-    values: Dict[str, Any]
+    values: dict[str, Any]
 
     def get(self, name: str) -> Any:
         if name in self.values:
@@ -483,7 +512,7 @@ class Module:
         raise RuntimeError(f"Undefined module attribute '{name}'")
 
 
-def _module(name: str, values: Dict[str, Any]) -> Module:
+def _module(name: str, values: dict[str, Any]) -> Module:
     return Module(name, values)
 
 
@@ -503,10 +532,10 @@ class ContinueSignal(Exception):
 class Interpreter:
     def __init__(
         self,
-        base_dir: Optional[Path] = None,
-        module_cache: Optional[Dict[str, Module]] = None,
-        current_file: Optional[Path] = None,
-        argv: Optional[List[str]] = None,
+        base_dir: Path | None = None,
+        module_cache: dict[str, Module] | None = None,
+        current_file: Path | None = None,
+        argv: list[str] | None = None,
     ) -> None:
         self.base_dir = base_dir
         self.current_file = current_file
@@ -545,7 +574,7 @@ class Interpreter:
             "any": lambda values: any(values),
             "all": lambda values: all(values),
             "enumerate": lambda values: list(enumerate(values)),
-            "zip": lambda *values: list(zip(*values)),
+            "zip": lambda *values: list(zip(*values, strict=False)),
             "sleep": self._builtin_sleep,
             "open": self._builtin_open,
             "create_task": self._builtin_create_task,
@@ -553,17 +582,22 @@ class Interpreter:
             "run_async": self._builtin_run_async,
             "none": None,
         }
-        self.use_bytecode = os.getenv("NOX_USE_BYTECODE", "1").lower() in {"1", "true", "yes", "on"}
+        self.use_bytecode = os.getenv("NOX_USE_BYTECODE", "1").lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
         self.env = Environment(values=dict(self.builtins))
         self.constants: set[str] = set()
-        self.call_stack: List[StackFrame] = []
-        self._active_method_classes: List[Optional[Class]] = []
-        self.module_line: Optional[int] = None
-        self.module_column: Optional[int] = None
-        self._yield_collector: Optional[List[Any]] = None
-        self._active_exceptions: List[BaseException] = []
-        self.traits: Dict[str, Trait] = {}
-        self.stdlib_modules: Dict[str, Module] = {}
+        self.call_stack: list[StackFrame] = []
+        self._active_method_classes: list[Class | None] = []
+        self.module_line: int | None = None
+        self.module_column: int | None = None
+        self._yield_collector: list[Any] | None = None
+        self._active_exceptions: list[BaseException] = []
+        self.traits: dict[str, Trait] = {}
+        self.stdlib_modules: dict[str, Module] = {}
         self._install_stdlib()
 
         self.builtins["http"] = self.env.get("http")
@@ -574,42 +608,87 @@ class Interpreter:
         if not self.use_bytecode:
             return False
 
-        supported = (Assign, CompoundAssign, ConstDef, Print, ExprStmt, Return, If, While, RepeatTimes, For, Define)
-        expr_supported = (Literal, Var, Binary, Call, ListLiteral, FString, Ternary, GetAttr, Lambda)
+        supported = (
+            Assign,
+            CompoundAssign,
+            ConstDef,
+            Print,
+            ExprStmt,
+            Return,
+            If,
+            While,
+            RepeatTimes,
+            For,
+            Define,
+        )
+        expr_supported = (
+            Literal,
+            Var,
+            Binary,
+            Call,
+            ListLiteral,
+            FString,
+            Ternary,
+            GetAttr,
+            Lambda,
+        )
 
         def _allowed_expr(expr: Any) -> bool:
             if isinstance(expr, expr_supported):
                 if isinstance(expr, Binary):
-                    return (expr.op in {"+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "??", "in"}
-                            and _allowed_expr(expr.left) and _allowed_expr(expr.right))
+                    return (
+                        expr.op
+                        in {
+                            "+",
+                            "-",
+                            "*",
+                            "/",
+                            "==",
+                            "!=",
+                            "<",
+                            "<=",
+                            ">",
+                            ">=",
+                            "**",
+                            "??",
+                            "in",
+                        }
+                        and _allowed_expr(expr.left)
+                        and _allowed_expr(expr.right)
+                    )
                 if isinstance(expr, Call):
-                    return (not expr.keywords
-                            and not expr.star_args
-                            and not expr.star_kwargs
-                            and _allowed_expr(expr.callee)
-                            and all(_allowed_expr(arg) for arg in expr.args))
+                    return (
+                        not expr.keywords
+                        and not expr.star_args
+                        and not expr.star_kwargs
+                        and _allowed_expr(expr.callee)
+                        and all(_allowed_expr(arg) for arg in expr.args)
+                    )
                 if isinstance(expr, ListLiteral):
                     return all(_allowed_expr(item) for item in expr.items)
                 if isinstance(expr, FString):
-                    return all(_allowed_expr(item) for item in expr.parts if not isinstance(item, str))
+                    return all(
+                        _allowed_expr(item)
+                        for item in expr.parts
+                        if not isinstance(item, str)
+                    )
                 if isinstance(expr, Ternary):
-                    return (_allowed_expr(expr.condition)
-                            and _allowed_expr(expr.then_expr)
-                            and _allowed_expr(expr.else_expr))
+                    return (
+                        _allowed_expr(expr.condition)
+                        and _allowed_expr(expr.then_expr)
+                        and _allowed_expr(expr.else_expr)
+                    )
                 if isinstance(expr, GetAttr):
                     return _allowed_expr(expr.target)
                 if isinstance(expr, Lambda):
-                    return (
-                        all(
-                            param.default is None
-                            and param.annotation is None
-                            and not param.is_vararg
-                            and not param.is_kwarg
-                            and not param.is_kwonly
-                            for param in expr.params
-                        )
-                        and all(_allowed_stmt(child) for child in [Return(expr.body)])
-                    )
+                    return all(
+                        param.default is None
+                        and param.annotation is None
+                        and not param.is_vararg
+                        and not param.is_kwarg
+                        and not param.is_kwonly
+                        for param in expr.params
+                    ) and all(_allowed_stmt(child) for child in [Return(expr.body)])
                 return True
             return False
 
@@ -644,24 +723,38 @@ class Interpreter:
                     and all(_allowed_stmt(child) for child in stmt.body)
                 )
             if isinstance(stmt, If):
-                return (_allowed_expr(stmt.condition)
-                        and all(_allowed_stmt(child) for child in stmt.then_body)
-                        and all(_allowed_expr(cond) and all(_allowed_stmt(child) for child in body)
-                                for cond, body in stmt.elif_parts)
-                        and (stmt.else_body is None or all(_allowed_stmt(child) for child in stmt.else_body)))
+                return (
+                    _allowed_expr(stmt.condition)
+                    and all(_allowed_stmt(child) for child in stmt.then_body)
+                    and all(
+                        _allowed_expr(cond)
+                        and all(_allowed_stmt(child) for child in body)
+                        for cond, body in stmt.elif_parts
+                    )
+                    and (
+                        stmt.else_body is None
+                        or all(_allowed_stmt(child) for child in stmt.else_body)
+                    )
+                )
             if isinstance(stmt, While):
-                return (stmt.else_body is None
-                        and _allowed_expr(stmt.condition)
-                        and all(_allowed_stmt(child) for child in stmt.body))
+                return (
+                    stmt.else_body is None
+                    and _allowed_expr(stmt.condition)
+                    and all(_allowed_stmt(child) for child in stmt.body)
+                )
             if isinstance(stmt, RepeatTimes):
-                return (stmt.else_body is None
-                        and _allowed_expr(stmt.count)
-                        and all(_allowed_stmt(child) for child in stmt.body))
+                return (
+                    stmt.else_body is None
+                    and _allowed_expr(stmt.count)
+                    and all(_allowed_stmt(child) for child in stmt.body)
+                )
             if isinstance(stmt, For):
-                return (len(stmt.names or [stmt.name]) == 1
-                        and stmt.else_body is None
-                        and _allowed_expr(stmt.iterable)
-                        and all(_allowed_stmt(child) for child in stmt.body))
+                return (
+                    len(stmt.names or [stmt.name]) == 1
+                    and stmt.else_body is None
+                    and _allowed_expr(stmt.iterable)
+                    and all(_allowed_stmt(child) for child in stmt.body)
+                )
             return False
 
         return all(_allowed_stmt(stmt) for stmt in program.statements)
@@ -685,7 +778,7 @@ class Interpreter:
                     len(code.consts),
                     len(code.functions),
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - VM fallback reports failures through the debug logger
                 _vm_logger.log(
                     CORE_LEVEL,
                     "VM cannot compile this action (%s); falling back to AST",
@@ -705,8 +798,12 @@ class Interpreter:
                         "VM cannot execute this action (%s); falling back to AST",
                         exc,
                     )
-                except Exception as exc:
-                    line = getattr(program.statements[0], "line", None) if len(program.statements) == 1 else None
+                except Exception as exc:  # noqa: BLE001 - VM fallback reports failures through the debug logger
+                    line = (
+                        getattr(program.statements[0], "line", None)
+                        if len(program.statements) == 1
+                        else None
+                    )
                     stack = self._build_stack(line, None)
                     wrapped = NoxRuntimeError(str(exc), line=line, stack=stack)
                     wrapped.display_name = type(exc).__name__
@@ -719,7 +816,9 @@ class Interpreter:
                     return None
 
         for stmt in program.statements:
-            _vm_logger.log(CORE_LEVEL, "engine=ast file=%s", self.current_file or "<module>")
+            _vm_logger.log(
+                CORE_LEVEL, "engine=ast file=%s", self.current_file or "<module>"
+            )
             self._exec_with_loc(stmt)
 
     def run_repl(self, program: Program) -> Any:
@@ -762,7 +861,9 @@ class Interpreter:
             if stmt.name in self.constants:
                 raise RuntimeError(f"Cannot reassign constant '{stmt.name}'")
             current = self.env.get(stmt.name)
-            self.env.set(stmt.name, self._apply_binary(current, stmt.op, self._eval(stmt.value)))
+            self.env.set(
+                stmt.name, self._apply_binary(current, stmt.op, self._eval(stmt.value))
+            )
             return
         if isinstance(stmt, ConstDef):
             if stmt.name in self.constants:
@@ -792,7 +893,9 @@ class Interpreter:
         if isinstance(stmt, YieldStmt):
             if self._yield_collector is None:
                 raise RuntimeError("yield can only be used inside a function")
-            self._yield_collector.append(self._eval(stmt.value) if stmt.value is not None else None)
+            self._yield_collector.append(
+                self._eval(stmt.value) if stmt.value is not None else None
+            )
             return
         if isinstance(stmt, AssignUnpack):
             values = self._eval(stmt.value)
@@ -801,14 +904,19 @@ class Interpreter:
             unpacked = list(values)
             if stmt.star_name is None:
                 if len(unpacked) != len(stmt.names):
-                    raise RuntimeError(f"Expected {len(stmt.names)} values, got {len(unpacked)}")
-                for name, value in zip(stmt.names, unpacked):
+                    raise RuntimeError(
+                        f"Expected {len(stmt.names)} values, got {len(unpacked)}"
+                    )
+                for name, value in zip(stmt.names, unpacked, strict=False):
                     self.env.set(name, value)
             else:
                 before = stmt.star_index or 0
                 after = len(stmt.names) - before
                 if len(unpacked) < before + after:
-                    raise RuntimeError(f"Expected at least {before + after} values, got {len(unpacked)}")
+                    raise RuntimeError(
+                        f"Expected at least {before + after} values, "
+                        f"got {len(unpacked)}"
+                    )
                 for index, name in enumerate(stmt.names[:before]):
                     self.env.set(name, unpacked[index])
                 end = len(unpacked) - after if after else len(unpacked)
@@ -818,11 +926,15 @@ class Interpreter:
             return
         if isinstance(stmt, Assert):
             if not self._truthy(self._eval(stmt.condition)):
-                message = self._eval(stmt.message) if stmt.message is not None else "Assertion failed"
+                message = (
+                    self._eval(stmt.message)
+                    if stmt.message is not None
+                    else "Assertion failed"
+                )
                 raise AssertionError(message)
             return
         if isinstance(stmt, EnumDef):
-            values: Dict[str, Any] = {}
+            values: dict[str, Any] = {}
             next_value = 0
             for member, value_expr in stmt.members:
                 value = self._eval(value_expr) if value_expr is not None else next_value
@@ -855,15 +967,21 @@ class Interpreter:
             self._eval(stmt.expr)
             return
         if isinstance(stmt, Define):
-            func = Function(stmt.name, stmt.params, stmt.body, self.env, is_async=stmt.is_async)
-            func.file = str(self.current_file) if self.current_file is not None else None
+            func = Function(
+                stmt.name, stmt.params, stmt.body, self.env, is_async=stmt.is_async
+            )
+            func.file = (
+                str(self.current_file) if self.current_file is not None else None
+            )
             func.line = getattr(stmt, "line", None)
             func.column = getattr(stmt, "column", None)
             decorated: Any = func
             if stmt.decorators:
                 for decorator_expr in reversed(stmt.decorators):
                     decorator = self._eval(decorator_expr)
-                    decorated = self._apply_decorator(decorator, decorated, decorator_expr)
+                    decorated = self._apply_decorator(
+                        decorator, decorated, decorator_expr
+                    )
             self.env.set(stmt.name, decorated)
             return
         if isinstance(stmt, StructDef):
@@ -871,7 +989,7 @@ class Interpreter:
             return
         if isinstance(stmt, With):
             items = stmt.items or [(stmt.expr, stmt.name)]
-            acquired: List[tuple[Any, Any, bool]] = []
+            acquired: list[tuple[Any, Any, bool]] = []
             try:
                 for item_expr, item_name in items:
                     resource = self._eval(item_expr)
@@ -899,10 +1017,18 @@ class Interpreter:
             self.traits[stmt.name] = Trait(stmt.name, stmt.methods)
             return
         if isinstance(stmt, ClassDef):
-            methods: Dict[str, Function] = {}
+            methods: dict[str, Function] = {}
             for method in stmt.methods:
-                fn = Function(method.name, method.params, method.body, self.env, is_async=method.is_async)
-                fn.file = str(self.current_file) if self.current_file is not None else None
+                fn = Function(
+                    method.name,
+                    method.params,
+                    method.body,
+                    self.env,
+                    is_async=method.is_async,
+                )
+                fn.file = (
+                    str(self.current_file) if self.current_file is not None else None
+                )
                 fn.line = getattr(method, "line", None)
                 fn.column = getattr(method, "column", None)
                 methods[method.name] = fn
@@ -911,7 +1037,13 @@ class Interpreter:
             if any(not isinstance(item, Class) for item in parents):
                 raise RuntimeError("Parents must be classes")
             parent = parents[0] if parents else None
-            klass = Class(stmt.name, methods, parent=parent, parents=parents, traits=stmt.traits or [])
+            klass = Class(
+                stmt.name,
+                methods,
+                parent=parent,
+                parents=parents,
+                traits=stmt.traits or [],
+            )
             for fn in methods.values():
                 fn.owner_class = klass
             self._validate_traits(klass)
@@ -979,7 +1111,7 @@ class Interpreter:
         if isinstance(stmt, RepeatTimes):
             count = self._eval(stmt.count)
             if not isinstance(count, int):
-                raise RuntimeError("repeat times expects an integer")
+                raise TypeError("repeat times expects an integer")
             completed = True
             for _ in range(count):
                 try:
@@ -1002,8 +1134,10 @@ class Interpreter:
                 else:
                     unpacked = list(item)
                     if len(unpacked) != len(names):
-                        raise RuntimeError(f"Expected {len(names)} loop values, got {len(unpacked)}")
-                    for name, value in zip(names, unpacked):
+                        raise RuntimeError(
+                            f"Expected {len(names)} loop values, got {len(unpacked)}"
+                        )
+                    for name, value in zip(names, unpacked, strict=False):
                         self.env.set(name, value)
                 try:
                     self._exec_block(stmt.body)
@@ -1025,7 +1159,7 @@ class Interpreter:
                 self._exec_block(stmt.otherwise)
             return
         if isinstance(stmt, Try):
-            signal: Optional[Exception] = None
+            signal: Exception | None = None
             try:
                 self._exec_block(stmt.try_body)
             except (ReturnSignal, BreakSignal, ContinueSignal) as ex:
@@ -1038,12 +1172,20 @@ class Interpreter:
                     else:
                         error_type = self._eval(error_type_expr)
                         original = getattr(ex, "original_exception", ex)
-                        matches = (isinstance(original, error_type) or
-                                   getattr(ex, "display_name", None) == getattr(error_type, "__name__", None)) \
-                            if isinstance(error_type, type) else False
+                        matches = (
+                            (
+                                isinstance(original, error_type)
+                                or getattr(ex, "display_name", None)
+                                == getattr(error_type, "__name__", None)
+                            )
+                            if isinstance(error_type, type)
+                            else False
+                        )
                     if matches:
                         if error_name:
-                            self.env.set(error_name, getattr(ex, "original_exception", ex))
+                            self.env.set(
+                                error_name, getattr(ex, "original_exception", ex)
+                            )
                         self._active_exceptions.append(ex)
                         try:
                             self._exec_block(body)
@@ -1061,11 +1203,11 @@ class Interpreter:
             return
         raise RuntimeError(f"Unknown statement {stmt}")
 
-    def _exec_block(self, statements: List[Stmt]) -> None:
+    def _exec_block(self, statements: list[Stmt]) -> None:
         for stmt in statements:
             self._exec_with_loc(stmt)
 
-    def _exec_function_body(self, statements: List[Stmt], env: Environment) -> Any:
+    def _exec_function_body(self, statements: list[Stmt], env: Environment) -> Any:
         previous = self.env
         self.env = env
         try:
@@ -1123,7 +1265,7 @@ class Interpreter:
         except FileNotFoundError as exc:
             stack = self._build_stack(line, column)
             raise NoxFileNotFoundError(str(exc), line, column, stack=stack) from None
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - runtime boundary preserves failures for the caller
             stack = self._build_stack(line, column)
             wrapped = NoxRuntimeError(str(exc), line, column, stack=stack)
             wrapped.display_name = type(exc).__name__
@@ -1149,7 +1291,9 @@ class Interpreter:
             return value
         if isinstance(expr, CompareChain):
             left = self._eval(expr.operands[0])
-            for op, operand in zip(expr.operators, expr.operands[1:]):
+            for op, operand in zip(
+                expr.operators, expr.operands[1:], strict=False
+            ):
                 right = self._eval(operand)
                 if not self._apply_binary(left, op, right):
                     return False
@@ -1168,8 +1312,13 @@ class Interpreter:
             if isinstance(callee, Function):
                 return self._call_function(callee, args, expr, kwargs)
             if isinstance(callee, BoundMethod):
-                return self._call_function(callee.function, [callee.instance] + args, expr, kwargs,
-                                           method_owner=callee.function.owner_class)
+                return self._call_function(
+                    callee.function,
+                    [callee.instance] + args,
+                    expr,
+                    kwargs,
+                    method_owner=callee.function.owner_class,
+                )
             if isinstance(callee, Class):
                 return self._call_class(callee, args, expr, kwargs)
             if isinstance(callee, StructType):
@@ -1181,10 +1330,15 @@ class Interpreter:
             raise RuntimeError("Can only call functions")
         if isinstance(expr, Lambda):
             body_stmt = Return(expr.body)
-            func = Function("<lambda>", expr.params, [body_stmt], self.env, is_async=False)
+            func = Function(
+                "<lambda>", expr.params, [body_stmt], self.env, is_async=False
+            )
             return func
         if isinstance(expr, FString):
-            return "".join(part if isinstance(part, str) else self._builtin_str(self._eval(part)) for part in expr.parts)
+            return "".join(
+                part if isinstance(part, str) else self._builtin_str(self._eval(part))
+                for part in expr.parts
+            )
         if isinstance(expr, Await):
             value = self._eval(expr.expr)
             if isinstance(value, Task):
@@ -1205,7 +1359,7 @@ class Interpreter:
         if isinstance(expr, StructInit):
             struct = self.env.get(expr.name)
             if not isinstance(struct, StructType):
-                raise RuntimeError(f"'{expr.name}' is not a struct")
+                raise TypeError(f"'{expr.name}' is not a struct")
             inst = StructInstance(struct)
             for key, value_expr in expr.fields:
                 inst.set(key, self._eval(value_expr))
@@ -1248,7 +1402,11 @@ class Interpreter:
                 return left not in right
             return self._apply_binary(left, expr.op, right)
         if isinstance(expr, Ternary):
-            return self._eval(expr.then_expr) if self._truthy(self._eval(expr.condition)) else self._eval(expr.else_expr)
+            return (
+                self._eval(expr.then_expr)
+                if self._truthy(self._eval(expr.condition))
+                else self._eval(expr.else_expr)
+            )
         if isinstance(expr, GetAttr):
             target = self._eval(expr.target)
             if isinstance(target, str):
@@ -1277,12 +1435,21 @@ class Interpreter:
         return bool(value)
 
     def _apply_binary(self, left: Any, op: str, right: Any) -> Any:
-        magic = {"+": "__add__", "-": "__sub__", "*": "__mul__", "/": "__truediv__",
-                 "//": "__floordiv__", "%": "__mod__", "**": "__pow__"}.get(op)
+        magic = {
+            "+": "__add__",
+            "-": "__sub__",
+            "*": "__mul__",
+            "/": "__truediv__",
+            "//": "__floordiv__",
+            "%": "__mod__",
+            "**": "__pow__",
+        }.get(op)
         if magic and isinstance(left, Instance):
             method = left.klass.get_method(magic)
             if method is not None:
-                return self._call_function(method, [left, right], method, method_owner=method.owner_class)
+                return self._call_function(
+                    method, [left, right], method, method_owner=method.owner_class
+                )
         if op == "+":
             return left + right
         if op == "-":
@@ -1296,7 +1463,7 @@ class Interpreter:
         if op == "%":
             return left % right
         if op == "**":
-            return left ** right
+            return left**right
         if op == "==":
             return left == right
         if op == "!=":
@@ -1333,42 +1500,62 @@ class Interpreter:
         try:
             instance = self.env.get("self")
         except NameError:
-            raise RuntimeError("parent() can only be used inside an instance method")
+            raise RuntimeError(
+                "parent() can only be used inside an instance method"
+            ) from None
         if not isinstance(instance, Instance):
-            raise RuntimeError("parent() can only be used inside an instance method")
-        owner = self._active_method_classes[-1] if self._active_method_classes else instance.klass
+            raise TypeError("parent() can only be used inside an instance method")
+        owner = (
+            self._active_method_classes[-1]
+            if self._active_method_classes
+            else instance.klass
+        )
         parents = owner.parents or ([owner.parent] if owner.parent else [])
         if not parents:
             raise RuntimeError("Class has no parent")
         parent = parents[0]
         if not expr.args and not expr.keywords and not expr.star_args:
             return ParentProxy(instance, parent)
-        if len(expr.args) == 1 and isinstance(expr.args[0], Call) and isinstance(expr.args[0].callee, Var):
+        if (
+            len(expr.args) == 1
+            and isinstance(expr.args[0], Call)
+            and isinstance(expr.args[0].callee, Var)
+        ):
             call = expr.args[0]
             method = parent.get_method(call.callee.name)
             if method is None:
                 raise RuntimeError(f"Parent has no method '{call.callee.name}'")
-            return self._call_function(method, [instance] + [self._eval(arg) for arg in call.args], call,
-                                       {key: self._eval(value) for key, value in (call.keywords or [])},
-                                       method_owner=method.owner_class)
+            return self._call_function(
+                method,
+                [instance] + [self._eval(arg) for arg in call.args],
+                call,
+                {key: self._eval(value) for key, value in (call.keywords or [])},
+                method_owner=method.owner_class,
+            )
         raise RuntimeError("Use parent().method() or parent(method(...))")
 
     def _builtin_len(self, value: Any) -> int:
         if isinstance(value, Instance):
             method = value.klass.get_method("__len__")
             if method is not None:
-                return self._call_function(method, [value], method, method_owner=method.owner_class)
+                return self._call_function(
+                    method, [value], method, method_owner=method.owner_class
+                )
         return len(value)
 
     def _builtin_str(self, value: Any) -> str:
         if isinstance(value, Instance):
             method = value.klass.get_method("__str__")
             if method is not None:
-                return str(self._call_function(method, [value], method, method_owner=method.owner_class))
+                return str(
+                    self._call_function(
+                        method, [value], method, method_owner=method.owner_class
+                    )
+                )
         return str(value)
 
     def _eval_comprehension(self, expr: Comprehension) -> Any:
-        results: List[Any] = []
+        results: list[Any] = []
         saved: dict[str, tuple[bool, Any]] = {}
         for name, _iterable, _filters, _is_async in expr.clauses:
             if name not in saved:
@@ -1418,7 +1605,7 @@ class Interpreter:
             return method(*args)
         return None
 
-    def _match_any_pattern(self, patterns: List[Expr], value: Any) -> bool:
+    def _match_any_pattern(self, patterns: list[Expr], value: Any) -> bool:
         for pattern in patterns:
             if isinstance(pattern, Var) and pattern.name == "_":
                 return True
@@ -1426,7 +1613,7 @@ class Interpreter:
                 return True
         return False
 
-    def _builtin_range(self, *args: Any) -> List[int]:
+    def _builtin_range(self, *args: Any) -> list[int]:
         if len(args) == 1 and isinstance(args[0], int):
             return list(range(args[0]))
         if len(args) == 2 and all(isinstance(a, int) for a in args):
@@ -1439,31 +1626,43 @@ class Interpreter:
         import time
 
         if not isinstance(ms, (int, float)):
-            raise RuntimeError("sleep expects a number")
+            raise TypeError("sleep expects a number")
         time.sleep(ms / 1000.0)
         return AsyncResult(None)
 
     def _builtin_open(self, path: Any, mode: Any = "r") -> Any:
         if not isinstance(path, str):
-            raise RuntimeError("open expects a string path")
+            raise TypeError("open expects a string path")
         if not isinstance(mode, str):
-            raise RuntimeError("open expects a string mode")
+            raise TypeError("open expects a string mode")
         return open(path, mode, encoding="utf-8")
 
     def _invoke_callable(
-        self, target: Any, args: List[Any], kwargs: Dict[str, Any] | None = None
+        self, target: Any, args: list[Any], kwargs: dict[str, Any] | None = None
     ) -> Any:
         kwargs = kwargs or {}
         if isinstance(target, BytecodeFunction):
             return target.call(args, kwargs)
         if isinstance(target, Function):
-            temp = Interpreter(base_dir=self.base_dir, module_cache=self.module_cache, current_file=self.current_file)
+            temp = Interpreter(
+                base_dir=self.base_dir,
+                module_cache=self.module_cache,
+                current_file=self.current_file,
+            )
             return target.call(temp, args, kwargs)
         if isinstance(target, BoundMethod):
-            temp = Interpreter(base_dir=self.base_dir, module_cache=self.module_cache, current_file=self.current_file)
+            temp = Interpreter(
+                base_dir=self.base_dir,
+                module_cache=self.module_cache,
+                current_file=self.current_file,
+            )
             return target.function.call(temp, [target.instance] + args, kwargs)
         if isinstance(target, Class):
-            temp = Interpreter(base_dir=self.base_dir, module_cache=self.module_cache, current_file=self.current_file)
+            temp = Interpreter(
+                base_dir=self.base_dir,
+                module_cache=self.module_cache,
+                current_file=self.current_file,
+            )
             return target.call(temp, args, kwargs)
         if callable(target):
             return target(*args, **kwargs)
@@ -1498,7 +1697,7 @@ class Interpreter:
 
     def _builtin_gather(self, tasks: Any) -> AsyncResult:
         if not isinstance(tasks, list):
-            raise RuntimeError("gather expects a list of tasks")
+            raise TypeError("gather expects a list of tasks")
         results = []
         for task in tasks:
             if isinstance(task, Task):
@@ -1526,19 +1725,23 @@ class Interpreter:
         timeout: Any = 30,
     ) -> Any:
         if not isinstance(method, str):
-            raise RuntimeError("http.request expects string method")
+            raise TypeError("http.request expects string method")
         if not isinstance(url, str):
-            raise RuntimeError("http.request expects string url")
+            raise TypeError("http.request expects string url")
         if not isinstance(timeout, (int, float)):
-            raise RuntimeError("http.request expects numeric timeout")
+            raise TypeError("http.request expects numeric timeout")
 
-        req_headers: Dict[str, str] = {}
+        parsed_url = urllib.parse.urlsplit(url)
+        if parsed_url.scheme.lower() not in {"http", "https"} or not parsed_url.netloc:
+            raise RuntimeError("http.request only supports http:// and https:// URLs")
+
+        req_headers: dict[str, str] = {}
         if headers is not None:
             if not isinstance(headers, dict):
                 raise RuntimeError("http.request headers must be a dict")
             req_headers = {str(k): str(v) for k, v in headers.items()}
 
-        body_bytes: Optional[bytes] = None
+        body_bytes: bytes | None = None
         if json_data is not None:
             body_bytes = json.dumps(json_data).encode("utf-8")
             if "Content-Type" not in req_headers:
@@ -1549,15 +1752,21 @@ class Interpreter:
             elif isinstance(data, str):
                 body_bytes = data.encode("utf-8")
             elif isinstance(data, dict):
-                body_bytes = urllib.parse.urlencode({str(k): str(v) for k, v in data.items()}).encode("utf-8")
+                body_bytes = urllib.parse.urlencode(
+                    {str(k): str(v) for k, v in data.items()}
+                ).encode("utf-8")
                 if "Content-Type" not in req_headers:
                     req_headers["Content-Type"] = "application/x-www-form-urlencoded"
             else:
                 body_bytes = str(data).encode("utf-8")
 
-        req = urllib.request.Request(url=url, data=body_bytes, method=method.upper(), headers=req_headers)
+        req = urllib.request.Request(  # noqa: S310, RUF100
+            url=url, data=body_bytes, method=method.upper(), headers=req_headers
+        )
         try:
-            with urllib.request.urlopen(req, timeout=float(timeout), context=_ssl_ctx) as resp:
+            with urllib.request.urlopen(  # noqa: S310, RUF100
+                req, timeout=float(timeout), context=_ssl_ctx
+            ) as resp:
                 raw = resp.read()
                 text = raw.decode("utf-8", errors="replace")
                 out = {
@@ -1568,7 +1777,7 @@ class Interpreter:
                 }
                 try:
                     out["json"] = json.loads(text)
-                except Exception:
+                except json.JSONDecodeError:
                     pass
                 return out
         except urllib.error.HTTPError as exc:
@@ -1581,11 +1790,13 @@ class Interpreter:
             }
             try:
                 out["json"] = json.loads(text)
-            except Exception:
+            except json.JSONDecodeError:
                 pass
             return out
 
-    def _builtin_http_get(self, url: Any, headers: Any = None, timeout: Any = 30) -> Any:
+    def _builtin_http_get(
+        self, url: Any, headers: Any = None, timeout: Any = 30
+    ) -> Any:
         return self._builtin_http_request("GET", url, headers=headers, timeout=timeout)
 
     def _builtin_http_post(
@@ -1605,27 +1816,29 @@ class Interpreter:
             timeout=timeout,
         )
 
-    def _builtin_http_serve(self, routes: Any, port: Any = 8080, options: Any = None) -> None:
+    def _builtin_http_serve(
+        self, routes: Any, port: Any = 8080, options: Any = None
+    ) -> None:
         import http.server
         import json as _json
         import socketserver
         import sys as _sys
-        from urllib.parse import urlparse, parse_qs
+        from urllib.parse import parse_qs, urlparse
 
         if not isinstance(port, int):
-            raise RuntimeError("http.serve expects integer port")
+            raise TypeError("http.serve expects integer port")
         if not isinstance(routes, list):
-            raise RuntimeError("http.serve expects list of routes")
+            raise TypeError("http.serve expects list of routes")
 
         compiled: list[tuple[str, list[str], Any]] = []
         for route in routes:
             if not isinstance(route, dict):
-                raise RuntimeError("http.serve route must be a dict")
+                raise TypeError("http.serve route must be a dict")
             method = route.get("method")
             path = route.get("path")
             handler = route.get("handler")
             if not isinstance(method, str) or not isinstance(path, str):
-                raise RuntimeError("http.serve route requires method and path")
+                raise TypeError("http.serve route requires method and path")
             parts = [p for p in path.strip("/").split("/") if p != ""]
             compiled.append((method.upper(), parts, handler))
 
@@ -1648,7 +1861,7 @@ class Interpreter:
                     continue
                 params: dict[str, str] = {}
                 matched = True
-                for s, p in zip(segs, parts):
+                for s, p in zip(segs, parts, strict=False):
                     if s.startswith("<") and s.endswith(">"):
                         params[s[1:-1]] = p
                     elif s != p:
@@ -1670,7 +1883,10 @@ class Interpreter:
                         rel = "index.html"
                     candidate = (static_root / rel).resolve()
                     try:
-                        if static_root.resolve() in candidate.parents or candidate == static_root.resolve():
+                        if (  # noqa: SIM102
+                            static_root.resolve() in candidate.parents
+                            or candidate == static_root.resolve()
+                        ):
                             if candidate.exists() and candidate.is_file():
                                 data = candidate.read_bytes()
                                 suffix = candidate.suffix.lower()
@@ -1683,17 +1899,33 @@ class Interpreter:
                                     mime = "text/javascript; charset=utf-8"
                                 elif suffix == ".json":
                                     mime = "application/json; charset=utf-8"
-                                elif suffix in {".png", ".jpg", ".jpeg", ".gif", ".svg"}:
+                                elif suffix in {
+                                    ".png",
+                                    ".jpg",
+                                    ".jpeg",
+                                    ".gif",
+                                    ".svg",
+                                }:
                                     mime = f"image/{suffix.lstrip('.')}"
                                 self.send_response(200)
                                 self.send_header("Content-Type", mime)
                                 self.end_headers()
                                 self.wfile.write(data)
                                 if log_enabled:
-                                    print(f"{self.command} {parsed.path} 200", file=_sys.__stdout__, flush=True)
+                                    print(
+                                        f"{self.command} {parsed.path} 200",
+                                        file=_sys.__stdout__,
+                                        flush=True,
+                                    )
                                 return
-                    except Exception:
-                        pass
+                    except OSError as exc:
+                        _vm_logger.log(
+                            CORE_LEVEL,
+                            "static file read failed path=%s: %s",
+                            candidate,
+                            exc,
+                            exc_info=True,
+                        )
 
                 if handler is None:
                     self.send_response(404)
@@ -1701,7 +1933,11 @@ class Interpreter:
                     self.end_headers()
                     self.wfile.write(b"Not Found")
                     if log_enabled:
-                        print(f"{self.command} {parsed.path} 404", file=_sys.__stdout__, flush=True)
+                        print(
+                            f"{self.command} {parsed.path} 404",
+                            file=_sys.__stdout__,
+                            flush=True,
+                        )
                     return
 
                 length = int(self.headers.get("Content-Length", "0") or "0")
@@ -1711,13 +1947,16 @@ class Interpreter:
                 if body_text:
                     try:
                         json_body = _json.loads(body_text)
-                    except Exception:
+                    except _json.JSONDecodeError:
                         json_body = None
 
                 req = SimpleNamespace(
                     method=self.command.upper(),
                     path=parsed.path,
-                    query={k: v[0] if len(v) == 1 else v for k, v in parse_qs(parsed.query).items()},
+                    query={
+                        k: v[0] if len(v) == 1 else v
+                        for k, v in parse_qs(parsed.query).items()
+                    },
                     params=params,
                     headers={k: v for k, v in self.headers.items()},
                     body=body_text,
@@ -1725,50 +1964,70 @@ class Interpreter:
                 )
 
                 try:
-                    if isinstance(handler, Function):
-                        result = handler.call(interpreter, [req])
-                    elif isinstance(handler, BoundMethod):
+                    if isinstance(handler, (Function, BoundMethod)):
                         result = handler.call(interpreter, [req])
                     elif callable(handler):
                         result = handler(req)
                     else:
-                        raise RuntimeError("Handler is not callable")
-                except Exception as exc:
+                        raise TypeError("Handler is not callable")
+                except Exception as exc:  # noqa: BLE001 - HTTP handler reports unexpected failures
                     self.send_response(500)
                     self.send_header("Content-Type", "text/plain; charset=utf-8")
                     self.end_headers()
                     self.wfile.write(b"Internal Server Error")
                     if log_enabled:
-                        print(f"{self.command} {parsed.path} 500", file=_sys.__stdout__, flush=True)
+                        print(
+                            f"{self.command} {parsed.path} 500",
+                            file=_sys.__stdout__,
+                            flush=True,
+                        )
                         error_name = getattr(exc, "display_name", type(exc).__name__)
                         if isinstance(exc, NoxRuntimeError) and exc.stack:
                             frame = exc.stack[-1]
                             error_file = frame.file or "<module>"
-                            error_line = frame.line if frame.line is not None else exc.line
+                            error_line = (
+                                frame.line if frame.line is not None else exc.line
+                            )
                             scope = frame.name
                         else:
-                            frame = interpreter.call_stack[-1] if interpreter.call_stack else None
+                            frame = (
+                                interpreter.call_stack[-1]
+                                if interpreter.call_stack
+                                else None
+                            )
                             error_file = (
-                                frame.file if frame and frame.file else
-                                str(interpreter.current_file) if interpreter.current_file else "<module>"
+                                frame.file
+                                if frame and frame.file
+                                else str(interpreter.current_file)
+                                if interpreter.current_file
+                                else "<module>"
                             )
                             error_line = (
-                                frame.line if frame and frame.line is not None else
-                                getattr(exc, "line", None) or interpreter.module_line
+                                frame.line
+                                if frame and frame.line is not None
+                                else getattr(exc, "line", None)
+                                or interpreter.module_line
                             )
                             scope = frame.name if frame else None
 
                         print("Traceback:", file=_sys.__stdout__)
                         line_label = str(error_line) if error_line is not None else "?"
-                        scope_label = f" in {scope}" if scope and scope != "<module>" else ""
+                        scope_label = (
+                            f" in {scope}" if scope and scope != "<module>" else ""
+                        )
                         print(
-                            f"  Error in {error_file} at line {line_label}{scope_label}:",
+                            f"  Error in {error_file} at line "
+                            f"{line_label}{scope_label}:",
                             file=_sys.__stdout__,
                         )
 
                         if error_line is not None and error_file != "<module>":
                             try:
-                                source_lines = Path(error_file).read_text(encoding="utf-8").splitlines()
+                                source_lines = (
+                                    Path(error_file)
+                                    .read_text(encoding="utf-8")
+                                    .splitlines()
+                                )
                             except (OSError, UnicodeError):
                                 source_lines = []
                             if 1 <= error_line <= len(source_lines):
@@ -1778,7 +2037,8 @@ class Interpreter:
                                 for number in range(start, end + 1):
                                     marker = ">" if number == error_line else " "
                                     print(
-                                        f"  {marker} {number:>{width}} {source_lines[number - 1]}",
+                                        f"  {marker} {number:>{width}} "
+                                        f"{source_lines[number - 1]}",
                                         file=_sys.__stdout__,
                                     )
 
@@ -1798,7 +2058,9 @@ class Interpreter:
 
                 if isinstance(body, (dict, list)):
                     body_bytes = _json.dumps(body).encode("utf-8")
-                    headers.setdefault("Content-Type", "application/json; charset=utf-8")
+                    headers.setdefault(
+                        "Content-Type", "application/json; charset=utf-8"
+                    )
                 else:
                     body_bytes = str(body).encode("utf-8")
                     headers.setdefault("Content-Type", "text/html; charset=utf-8")
@@ -1809,7 +2071,11 @@ class Interpreter:
                 self.end_headers()
                 self.wfile.write(body_bytes)
                 if log_enabled:
-                    print(f"{self.command} {parsed.path} {int(status)}", file=_sys.__stdout__, flush=True)
+                    print(
+                        f"{self.command} {parsed.path} {int(status)}",
+                        file=_sys.__stdout__,
+                        flush=True,
+                    )
 
             def do_GET(self) -> None:
                 self._handle()
@@ -1823,23 +2089,28 @@ class Interpreter:
         with socketserver.TCPServer(("", port), Handler) as httpd:
             try:
                 if log_enabled:
-                    print(f"* Running on http://127.0.0.1:{port}", file=_sys.__stdout__, flush=True)
-                    print(f"* Press CTRL+C to quit", file=_sys.__stdout__, flush=True)
+                    print(
+                        f"* Running on http://127.0.0.1:{port}",
+                        file=_sys.__stdout__,
+                        flush=True,
+                    )
+                    print("* Press CTRL+C to quit", file=_sys.__stdout__, flush=True)
                 httpd.serve_forever()
             except KeyboardInterrupt:
                 return
 
     def _install_stdlib(self) -> None:
         import datetime as _datetime
-        import math as _math
         import json as _json
+        import math as _math
         import os as _os
         import random as _random
-        import time as _time
         import re as _re
+        import time as _time
         from collections import Counter as _Counter
-        from . import process as _process_module
+
         from . import compiler as _compiler_module
+        from . import process as _process_module
 
         math_mod = _module(
             "math",
@@ -1876,7 +2147,9 @@ class Interpreter:
             {
                 "sleep": self._builtin_sleep,
                 "now": lambda: int(_time.time() * 1000),
-                "date": _module("date", {"today": lambda: _datetime.date.today().isoformat()}),
+                "date": _module(
+                    "date", {"today": lambda: _datetime.date.today().isoformat()}
+                ),
             },
         )
 
@@ -1891,28 +2164,44 @@ class Interpreter:
         fs_mod = _module(
             "fs",
             {
-                "read":   lambda path: self._resolve_fs_path(path).read_text(encoding="utf-8"),
-                "write":  lambda path, text: self._resolve_fs_path(path).write_text(str(text), encoding="utf-8"),
+                "read": lambda path: self._resolve_fs_path(path).read_text(
+                    encoding="utf-8"
+                ),
+                "write": lambda path, text: self._resolve_fs_path(path).write_text(
+                    str(text), encoding="utf-8"
+                ),
                 "exists": lambda path: self._resolve_fs_path(path).exists(),
                 "path": lambda path: self._resolve_fs_path(str(path)),
-                "mkdir": lambda path, parents=True, exist_ok=True: self._resolve_fs_path(str(path)).mkdir(parents=parents, exist_ok=exist_ok),
+                "mkdir": lambda path, parents=True, exist_ok=True: (
+                    self._resolve_fs_path(str(path)).mkdir(
+                        parents=parents, exist_ok=exist_ok
+                    )
+                ),
                 "remove": lambda path: self._resolve_fs_path(str(path)).unlink(),
-                "listdir": lambda path=".": [item.name for item in self._resolve_fs_path(str(path)).iterdir()],
+                "listdir": lambda path=".": [
+                    item.name for item in self._resolve_fs_path(str(path)).iterdir()
+                ],
             },
         )
 
-        regex_mod = _module("regex", {
-            "findall": _re.findall,
-            "search": _re.search,
-            "match": _re.match,
-            "sub": _re.sub,
-            "split": _re.split,
-            "compile": _re.compile,
-        })
-        collections_mod = _module("collections", {
-            "count": lambda values: dict(_Counter(values)),
-            "Counter": _Counter,
-        })
+        regex_mod = _module(
+            "regex",
+            {
+                "findall": _re.findall,
+                "search": _re.search,
+                "match": _re.match,
+                "sub": _re.sub,
+                "split": _re.split,
+                "compile": _re.compile,
+            },
+        )
+        collections_mod = _module(
+            "collections",
+            {
+                "count": lambda values: dict(_Counter(values)),
+                "Counter": _Counter,
+            },
+        )
 
         os_mod = _module(
             "os",
@@ -1984,8 +2273,12 @@ class Interpreter:
         compiler_mod = _module("compiler", _compiler_module._make_module_values())
 
         from . import clib as _clib_module
+
         _base = str(self.base_dir) if self.base_dir else None
-        _load_with_base = lambda path: _clib_module.load(path, base_dir=_base)
+
+        def _load_with_base(path):
+            return _clib_module.load(path, base_dir=_base)
+
         clib_values = {**_clib_module._make_module_values(), "load": _load_with_base}
         clib_mod = _module("clib", clib_values)
 
@@ -2019,17 +2312,25 @@ class Interpreter:
         self.env.set("regex", regex_mod)
         self.env.set("collections", collections_mod)
 
-    def _bind_args(self, params: List[Param], args: List[Any], env: Environment, kwargs: Dict[str, Any] | None = None) -> Dict[str, Any]:
-        bound: Dict[str, Any] = {}
+    def _bind_args(
+        self,
+        params: list[Param],
+        args: list[Any],
+        env: Environment,
+        kwargs: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        bound: dict[str, Any] = {}
         positional = list(args)
         keywords = dict(kwargs or {})
         vararg = next((p for p in params if p.is_vararg), None)
         kwarg = next((p for p in params if p.is_kwarg), None)
-        positional_params = [p for p in params if not p.is_vararg and not p.is_kwarg and not p.is_kwonly]
+        positional_params = [
+            p for p in params if not p.is_vararg and not p.is_kwarg and not p.is_kwonly
+        ]
         if len(positional) > len(positional_params) and vararg is None:
             raise RuntimeError("Too many positional arguments")
-        leftovers = positional[len(positional_params):]
-        positional = positional[:len(positional_params)]
+        leftovers = positional[len(positional_params) :]
+        positional = positional[: len(positional_params)]
         if vararg is not None:
             bound[vararg.name] = tuple(leftovers)
         for param in params:
@@ -2052,9 +2353,16 @@ class Interpreter:
             raise RuntimeError(f"Unexpected keyword argument '{next(iter(keywords))}'")
         for param in params:
             if param.annotation and param.name in bound:
-                expected = {"int": int, "float": float, "string": str, "bool": bool}.get(param.annotation)
+                expected = {
+                    "int": int,
+                    "float": float,
+                    "string": str,
+                    "bool": bool,
+                }.get(param.annotation)
                 if expected is not None and not isinstance(bound[param.name], expected):
-                    raise TypeError(f"Argument '{param.name}' expected {param.annotation}")
+                    raise TypeError(
+                        f"Argument '{param.name}' expected {param.annotation}"
+                    )
         return bound
 
     def _eval_in_env(self, expr: Expr, env: Environment) -> Any:
@@ -2072,13 +2380,23 @@ class Interpreter:
                 raise RuntimeError(f"Unknown trait '{trait_name}'")
             for method in trait.methods:
                 if klass.get_method(method) is None:
-                    raise RuntimeError(f"Class '{klass.name}' missing trait method '{method}'")
+                    raise RuntimeError(
+                        f"Class '{klass.name}' missing trait method '{method}'"
+                    )
 
-    def _call_function(self, function: Function, args: List[Any], call_expr: Expr, kwargs: Dict[str, Any] | None = None,
-                       method_owner: Optional[Class] = None) -> Any:
+    def _call_function(
+        self,
+        function: Function,
+        args: list[Any],
+        call_expr: Expr,
+        kwargs: dict[str, Any] | None = None,
+        method_owner: Class | None = None,
+    ) -> Any:
         line = getattr(call_expr, "line", None)
         column = getattr(call_expr, "column", None)
-        file_name = function.file or (str(self.current_file) if self.current_file is not None else "<module>")
+        file_name = function.file or (
+            str(self.current_file) if self.current_file is not None else "<module>"
+        )
         self.call_stack.append(StackFrame(file_name, line, column, function.name))
         if method_owner is not None:
             self._active_method_classes.append(method_owner)
@@ -2089,11 +2407,18 @@ class Interpreter:
                 self._active_method_classes.pop()
             self.call_stack.pop()
 
-    def _call_class(self, klass: Class, args: List[Any], call_expr: Expr,
-                    kwargs: Dict[str, Any] | None = None) -> Any:
+    def _call_class(
+        self,
+        klass: Class,
+        args: list[Any],
+        call_expr: Expr,
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
         line = getattr(call_expr, "line", None)
         column = getattr(call_expr, "column", None)
-        file_name = str(self.current_file) if self.current_file is not None else "<module>"
+        file_name = (
+            str(self.current_file) if self.current_file is not None else "<module>"
+        )
         self.call_stack.append(StackFrame(file_name, line, column, klass.name))
         try:
             return klass.call(self, args, kwargs)
@@ -2104,21 +2429,32 @@ class Interpreter:
         if isinstance(decorator, Function):
             return self._call_function(decorator, [target], expr)
         if isinstance(decorator, BoundMethod):
-            return self._call_function(decorator.function, [decorator.instance, target], expr)
+            return self._call_function(
+                decorator.function, [decorator.instance, target], expr
+            )
         if isinstance(decorator, Class):
             return self._call_class(decorator, [target], expr)
         if callable(decorator):
             return decorator(target)
         raise RuntimeError("Decorator must be callable")
 
-    def _build_stack(self, line: int | None, column: int | None) -> List[StackFrame]:
-        frames: List[StackFrame] = []
-        file_name = str(self.current_file) if self.current_file is not None else "<module>"
-        frames.append(StackFrame(file_name, self.module_line or line, self.module_column or column, "<module>"))
+    def _build_stack(self, line: int | None, column: int | None) -> list[StackFrame]:
+        frames: list[StackFrame] = []
+        file_name = (
+            str(self.current_file) if self.current_file is not None else "<module>"
+        )
+        frames.append(
+            StackFrame(
+                file_name,
+                self.module_line or line,
+                self.module_column or column,
+                "<module>",
+            )
+        )
         frames.extend(self.call_stack)
         return frames
 
-    def _load_module(self, module_parts: List[str]) -> Module:
+    def _load_module(self, module_parts: list[str]) -> Module:
         module_key = ".".join(module_parts)
 
         try:
@@ -2163,9 +2499,9 @@ class Interpreter:
         self.module_cache[module_key] = module
         return module
 
-    def _resolve_module_path(self, module_parts: List[str]) -> Path | None:
+    def _resolve_module_path(self, module_parts: list[str]) -> Path | None:
         base_dir = self.base_dir if self.base_dir is not None else Path.cwd()
-        candidates: List[Path] = []
+        candidates: list[Path] = []
 
         if module_parts and module_parts[0].startswith("."):
             dots = len(module_parts[0])
@@ -2174,11 +2510,17 @@ class Interpreter:
                 relative_base = relative_base.parent
             relative_parts = module_parts[1:]
             if relative_parts:
-                candidates.append(relative_base.joinpath(*relative_parts).with_suffix(".nox"))
-                candidates.append(relative_base.joinpath(*relative_parts) / "__init__.nox")
+                candidates.append(
+                    relative_base.joinpath(*relative_parts).with_suffix(".nox")
+                )
+                candidates.append(
+                    relative_base.joinpath(*relative_parts) / "__init__.nox"
+                )
             else:
                 candidates.append(relative_base / "__init__.nox")
-            return next((candidate for candidate in candidates if candidate.exists()), None)
+            return next(
+                (candidate for candidate in candidates if candidate.exists()), None
+            )
 
         candidates.append(base_dir.joinpath(*module_parts).with_suffix(".nox"))
         candidates.append(base_dir.joinpath(*module_parts) / "__init__.nox")

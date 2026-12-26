@@ -2,30 +2,35 @@ from __future__ import annotations
 
 import ctypes
 import io
+import logging
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any
 
-_C_TYPE_MAP: Dict[str, Any] = {
-    "void":               None,
-    "int":                ctypes.c_int,
-    "unsigned":           ctypes.c_uint,
-    "unsigned int":       ctypes.c_uint,
-    "long":               ctypes.c_long,
-    "unsigned long":      ctypes.c_ulong,
-    "long long":          ctypes.c_longlong,
+from .debug import CORE_LEVEL
+
+_logger = logging.getLogger("nox.clib")
+
+_C_TYPE_MAP: dict[str, Any] = {
+    "void": None,
+    "int": ctypes.c_int,
+    "unsigned": ctypes.c_uint,
+    "unsigned int": ctypes.c_uint,
+    "long": ctypes.c_long,
+    "unsigned long": ctypes.c_ulong,
+    "long long": ctypes.c_longlong,
     "unsigned long long": ctypes.c_ulonglong,
-    "short":              ctypes.c_short,
-    "unsigned short":     ctypes.c_ushort,
-    "char":               ctypes.c_char,
-    "unsigned char":      ctypes.c_ubyte,
-    "float":              ctypes.c_float,
-    "double":             ctypes.c_double,
-    "size_t":             ctypes.c_size_t,
-    "char*":              ctypes.c_char_p,
-    "const char*":        ctypes.c_char_p,
-    "void*":              ctypes.c_void_p,
+    "short": ctypes.c_short,
+    "unsigned short": ctypes.c_ushort,
+    "char": ctypes.c_char,
+    "unsigned char": ctypes.c_ubyte,
+    "float": ctypes.c_float,
+    "double": ctypes.c_double,
+    "size_t": ctypes.c_size_t,
+    "char*": ctypes.c_char_p,
+    "const char*": ctypes.c_char_p,
+    "void*": ctypes.c_void_p,
 }
 
 
@@ -52,6 +57,7 @@ def _map_type(type_str: str) -> Any:
         ctype = ctypes.POINTER(ctype)
     return ctype
 
+
 def _preprocess_header(header_path: str) -> str:
     try:
         import pcpp
@@ -77,6 +83,7 @@ def _preprocess_header(header_path: str) -> str:
     src = re.sub(r"//[^\n]*", "", src)
     src = re.sub(r"^\s*#[^\n]*", "", src, flags=re.MULTILINE)
     return src
+
 
 _FUNC_RE = re.compile(
     r"""
@@ -112,8 +119,8 @@ def _parse_param_type(param: str) -> Any:
     return _map_type(type_str)
 
 
-def _parse_functions(header_content: str) -> Dict[str, Dict[str, Any]]:
-    functions: Dict[str, Dict[str, Any]] = {}
+def _parse_functions(header_content: str) -> dict[str, dict[str, Any]]:
+    functions: dict[str, dict[str, Any]] = {}
 
     for m in _FUNC_RE.finditer(header_content):
         ret_raw = m.group(1).strip()
@@ -137,6 +144,7 @@ def _parse_functions(header_content: str) -> Dict[str, Dict[str, Any]]:
 
     return functions
 
+
 class CLib:
     def __init__(self, lib: ctypes.CDLL, name: str) -> None:
         self._lib = lib
@@ -145,9 +153,12 @@ class CLib:
     def get(self, attr: str) -> Any:
         try:
             fn = getattr(self._lib, attr)
-        except AttributeError:
-            raise RuntimeError(f"C library '{self._name}' has no symbol '{attr}'")
-        
+        except AttributeError as exc:
+            message = f"C library '{self._name}' has no symbol '{attr}'"
+            if _logger.isEnabledFor(CORE_LEVEL):
+                raise RuntimeError(message) from exc
+            raise RuntimeError(message) from None
+
         def wrapper(*args):
             converted = []
             for arg in args:
@@ -159,11 +170,12 @@ class CLib:
             if isinstance(result, bytes):
                 return result.decode("utf-8")
             return result
-        
+
         return wrapper
-    
+
     def __repr__(self) -> str:
         return f"<CLib '{self._name}'>"
+
 
 def _find_lib(base_path: str) -> str:
     p = Path(base_path)
@@ -269,9 +281,7 @@ def _c_string_array(values: Any) -> Any:
 
 
 def _string_buffer(size: Any) -> Any:
-    n = int(size)
-    if n < 1:
-        n = 1
+    n = max(int(size), 1)
     return ctypes.create_string_buffer(n)
 
 
@@ -299,7 +309,7 @@ def _make_func(addr: Any, restype: Any = None, argtypes: Any = None) -> Any:
     return fn_type(int(addr))
 
 
-def load(path: str, base_dir: str = None) -> CLib:
+def load(path: str, base_dir: str | None = None) -> CLib:
     p = Path(path)
     if not p.is_absolute():
         if base_dir:
@@ -329,14 +339,15 @@ def load(path: str, base_dir: str = None) -> CLib:
 
 def call(clib: Any, func_name: str, *args: Any) -> Any:
     if not isinstance(clib, CLib):
-        raise RuntimeError("clib.call expects a CLib object as first argument")
+        raise TypeError("clib.call expects a CLib object as first argument")
     fn = clib.get(func_name)
     return fn(*args)
 
-def _make_module_values() -> Dict[str, Any]:
+
+def _make_module_values() -> dict[str, Any]:
     return {
-        "load":   load,
-        "call":   call,
+        "load": load,
+        "call": call,
         "uint_ref": _uint_ref,
         "int_ref": _int_ref,
         "float_ref": _float_ref,
@@ -353,13 +364,13 @@ def _make_module_values() -> Dict[str, Any]:
         "string_buffer": _string_buffer,
         "buffer_text": _buffer_text,
         "make_func": _make_func,
-        "c_int":        ctypes.c_int,
-        "c_uint":       ctypes.c_uint,
-        "c_ubyte":      ctypes.c_ubyte,
-        "c_float":      ctypes.c_float,
-        "c_double":     ctypes.c_double,
-        "c_char_p":     ctypes.c_char_p,
-        "c_void_p":     ctypes.c_void_p,
-        "c_long":       ctypes.c_long,
-        "c_size_t":     ctypes.c_size_t,
+        "c_int": ctypes.c_int,
+        "c_uint": ctypes.c_uint,
+        "c_ubyte": ctypes.c_ubyte,
+        "c_float": ctypes.c_float,
+        "c_double": ctypes.c_double,
+        "c_char_p": ctypes.c_char_p,
+        "c_void_p": ctypes.c_void_p,
+        "c_long": ctypes.c_long,
+        "c_size_t": ctypes.c_size_t,
     }

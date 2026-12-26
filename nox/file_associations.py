@@ -6,11 +6,15 @@ import configparser
 import logging
 import os
 import shutil
+import shlex
 import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+from . import __version__
+from .install_path import _same_path, is_older_nox, register_path
 
 logger = logging.getLogger("nox.associations")
 
@@ -21,7 +25,14 @@ LINUX_MARKER_NAME = "file-associations-installed"
 
 FILE_TYPES = (
     (".nox", "Nox.Source", "Nox source file", "nox.png", "nox-source", "text/x-nox"),
-    (".noxc", "Nox.Bytecode", "Nox bytecode file", "noxc.png", "nox-bytecode", "application/x-nox-bytecode"),
+    (
+        ".noxc",
+        "Nox.Bytecode",
+        "Nox bytecode file",
+        "noxc.png",
+        "nox-bytecode",
+        "application/x-nox-bytecode",
+    ),
 )
 
 
@@ -29,8 +40,8 @@ def _is_standalone() -> bool:
     if getattr(sys, "frozen", False):
         return True
     try:
-        import __compiled__  # type: ignore[import-not-found]  # noqa: F401
-    except ImportError:
+        _ = __compiled__  # type: ignore[name-defined]  # noqa: F821
+    except NameError:
         return False
     return True
 
@@ -61,12 +72,22 @@ def _png_to_ico(png_path: Path, ico_path: Path) -> None:
     directory = struct.pack("<HHH", 0, 1, 1)
     entry = struct.pack("<BBBBHHII", 0, 0, 0, 0, 1, 32, len(png), 22)
     ico_path.parent.mkdir(parents=True, exist_ok=True)
-    ico_path.write_bytes(directory + entry + png)
+    data = directory + entry + png
+    if not ico_path.is_file() or ico_path.read_bytes() != data:
+        ico_path.write_bytes(data)
 
 
 def _standalone_executable() -> Path | None:
     if not _is_standalone():
         return None
+    # Nuitka onefile builds expose the original launcher through argv[0].
+    if not getattr(sys, "frozen", False) and sys.argv:
+        launcher = Path(sys.argv[0])
+        if not launcher.is_file():
+            found = shutil.which(sys.argv[0])
+            launcher = Path(found) if found else launcher
+        if launcher.is_file():
+            return launcher.resolve()
     executable = Path(sys.executable)
     if not executable.is_file():
         return None
@@ -87,6 +108,12 @@ def _windows_marker_exists() -> bool:
 def _set_registry_value(path: str, name: str, value: str, value_type: int) -> None:
     import winreg
 
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            if winreg.QueryValueEx(key, name) == (value, value_type):
+                return
+    except FileNotFoundError:
+        pass
     with winreg.CreateKeyEx(
         winreg.HKEY_CURRENT_USER,
         path,
@@ -96,11 +123,48 @@ def _set_registry_value(path: str, name: str, value: str, value_type: int) -> No
         winreg.SetValueEx(key, name, 0, value_type, value)
 
 
-def _register_windows(executable: Path) -> bool:
+def _get_registry_value(path: str, name: str = "") -> str | None:
     import winreg
 
-    if _windows_marker_exists():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            value, _ = winreg.QueryValueEx(key, name)
+            return value if isinstance(value, str) else None
+    except FileNotFoundError:
+        return None
+
+
+def _merged_class_value(path: str) -> str | None:
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, path) as key:
+            value, _ = winreg.QueryValueEx(key, "")
+            return value if isinstance(value, str) else None
+    except FileNotFoundError:
+        return None
+
+
+def _command_executable(command: str) -> Path | None:
+    # Nox writes a quoted executable followed by the file argument.
+    command = command.strip()
+    if command.startswith('"'):
+        end = command.find('"', 1)
+        return Path(command[1:end]) if end > 1 else None
+    return Path(command.split()[0]) if command else None
+
+
+def _can_update_command(command: str | None, executable: Path) -> bool:
+    if not command:
         return True
+    previous = _command_executable(command)
+    return previous is not None and (
+        _same_path(previous, executable) or is_older_nox(previous, __version__)
+    )
+
+
+def _register_windows(executable: Path) -> bool:
+    import winreg
 
     source_png = _icon_source("nox.png")
     bytecode_png = _icon_source("noxc.png")
@@ -116,19 +180,33 @@ def _register_windows(executable: Path) -> bool:
 
     for extension, prog_id, description, _png, _mime_icon, _mime_type in FILE_TYPES:
         extension_key = f"{classes_root}\\{extension}"
-        _set_registry_value(extension_key, "", prog_id, winreg.REG_SZ)
+        prog_id_key = f"{classes_root}\\{prog_id}"
+        command_key = f"{prog_id_key}\\shell\\open\\command"
+        existing = _merged_class_value(f"{prog_id}\\shell\\open\\command")
+        if not _can_update_command(existing, executable):
+            continue
+        # Never replace another application's default association.
+        default = _get_registry_value(extension_key)
+        if not default:
+            # A machine-wide default may also exist in the merged classes view.
+            try:
+                with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, extension) as key:
+                    merged, _ = winreg.QueryValueEx(key, "")
+            except FileNotFoundError:
+                merged = None
+            if not merged:
+                _set_registry_value(extension_key, "", prog_id, winreg.REG_SZ)
         _set_registry_value(
             f"{extension_key}\\OpenWithProgids", prog_id, "", winreg.REG_SZ
         )
 
-        prog_id_key = f"{classes_root}\\{prog_id}"
         _set_registry_value(prog_id_key, "", description, winreg.REG_SZ)
         icon_file = source_ico if extension == ".nox" else bytecode_ico
         _set_registry_value(
             f"{prog_id_key}\\DefaultIcon", "", f'"{icon_file}",0', winreg.REG_SZ
         )
         _set_registry_value(
-            f"{prog_id_key}\\shell\\open\\command", "", command, winreg.REG_SZ
+            command_key, "", command, winreg.REG_SZ
         )
         _set_registry_value(
             f"{capabilities_key}\\FileAssociations", extension, prog_id, winreg.REG_SZ
@@ -148,8 +226,14 @@ def _register_windows(executable: Path) -> bool:
         winreg.REG_SZ,
     )
 
-    # This marker prevents later launches from rewriting the user's choices.
+    # Retain the marker for compatibility with older Nox installations.
     _set_registry_value(WINDOWS_MARKER_KEY, WINDOWS_MARKER_NAME, "1", winreg.REG_SZ)
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)
+    except (AttributeError, OSError):
+        logger.debug("Could not notify shell of association changes", exc_info=True)
     return True
 
 
@@ -175,8 +259,24 @@ def _register_linux(executable: Path) -> bool:
     data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
     config_home = _linux_config_home()
     marker = config_home / "nox" / LINUX_MARKER_NAME
-    if marker.is_file():
-        return True
+    desktop_file = data_home / "applications" / f"{APP_ID}.desktop"
+    if desktop_file.is_file():
+        desktop = configparser.ConfigParser(interpolation=None, strict=False)
+        desktop.optionxform = str
+        desktop.read(desktop_file, encoding="utf-8")
+        command = desktop.get("Desktop Entry", "Exec", fallback="")
+        if command:
+            try:
+                parts = shlex.split(command)
+            except ValueError:
+                return False
+            if parts and _same_path(parts[0], executable) and marker.is_file():
+                return True
+            if not parts or not (
+                _same_path(parts[0], executable)
+                or is_older_nox(Path(parts[0]), __version__)
+            ):
+                return False
 
     source_icon = _icon_source("nox.png")
     bytecode_icon = _icon_source("noxc.png")
@@ -188,9 +288,14 @@ def _register_linux(executable: Path) -> bool:
     for icon_name, source_path in icons.items():
         if not source_path.is_file():
             raise FileNotFoundError(f"Missing Nox icon: {source_path}")
-        target = data_home / "icons" / "hicolor" / "256x256" / (
-            "apps" if icon_name == "nox-app" else "mimetypes"
-        ) / f"{icon_name}.png"
+        target = (
+            data_home
+            / "icons"
+            / "hicolor"
+            / "256x256"
+            / ("apps" if icon_name == "nox-app" else "mimetypes")
+            / f"{icon_name}.png"
+        )
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source_path, target)
 
@@ -216,8 +321,10 @@ def _register_linux(executable: Path) -> bool:
     _write_linux_mime_xml(mime_xml)
     update_mime = shutil.which("update-mime-database")
     if update_mime is None:
-        raise RuntimeError("update-mime-database is required to register Nox file types")
-    result = subprocess.run(
+        raise RuntimeError(
+            "update-mime-database is required to register Nox file types"
+        )
+    result = subprocess.run(  # noqa: S603, RUF100 - invoke update-mime-database from PATH
         [update_mime, str(data_home / "mime")],
         capture_output=True,
         check=False,
@@ -231,15 +338,28 @@ def _register_linux(executable: Path) -> bool:
     mimeapps.optionxform = str
     if mimeapps_path.is_file():
         mimeapps.read(mimeapps_path, encoding="utf-8")
+    changed = False
     if not mimeapps.has_section("Default Applications"):
         mimeapps.add_section("Default Applications")
     if not mimeapps.has_section("Added Associations"):
         mimeapps.add_section("Added Associations")
     for _extension, _prog_id, _description, _png, _icon_name, mime_type in FILE_TYPES:
-        mimeapps.set("Default Applications", mime_type, f"{APP_ID}.desktop;")
-        mimeapps.set("Added Associations", mime_type, f"{APP_ID}.desktop;")
-    with mimeapps_path.open("w", encoding="utf-8") as file:
-        mimeapps.write(file)
+        current = mimeapps.get("Default Applications", mime_type, fallback="")
+        default_ids = [item for item in current.split(";") if item]
+        if default_ids and default_ids[0] != f"{APP_ID}.desktop":
+            continue
+        if not current.strip("; "):
+            mimeapps.set("Default Applications", mime_type, f"{APP_ID}.desktop;")
+            changed = True
+        added = mimeapps.get("Added Associations", mime_type, fallback="")
+        ids = [item for item in added.split(";") if item]
+        if f"{APP_ID}.desktop" not in ids:
+            ids.append(f"{APP_ID}.desktop")
+            mimeapps.set("Added Associations", mime_type, ";".join(ids) + ";")
+            changed = True
+    if changed:
+        with mimeapps_path.open("w", encoding="utf-8") as file:
+            mimeapps.write(file)
 
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text("1\n", encoding="ascii")
@@ -257,7 +377,21 @@ def register_file_associations_on_first_launch() -> bool:
             return _register_windows(executable)
         if sys.platform.startswith("linux"):
             return _register_linux(executable)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - optional registration must not prevent startup
         # Association failure must not prevent the interpreter from starting.
         logger.warning("Could not register Nox file associations: %s", exc)
     return False
+
+
+def register_standalone_installation() -> None:
+    """Update user PATH and Nox-owned file associations for standalone builds."""
+    if os.environ.get("NOX_SKIP_INSTALL_REGISTRATION") == "1":
+        return
+    executable = _standalone_executable()
+    if executable is None:
+        return
+    try:
+        register_path(executable, __version__)
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not update Nox PATH: %s", exc)
+    register_file_associations_on_first_launch()

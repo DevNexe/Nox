@@ -1,8 +1,13 @@
 from __future__ import annotations
 
-import ssl as _ssl
 import re
+import ssl as _ssl
 import sys
+import shutil
+import tempfile
+from html.parser import HTMLParser
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -34,7 +39,9 @@ def _create_console() -> Console:
 
     force_ascii = os.getenv("Nox_ASCII", "").lower() in {"1", "true", "yes"}
     if force_ascii:
-        return Console(legacy_windows=True, force_terminal=True, color_system="standard")
+        return Console(
+            legacy_windows=True, force_terminal=True, color_system="standard"
+        )
     return Console(force_terminal=True, color_system="truecolor")
 
 
@@ -59,8 +66,10 @@ class _SpeedColumn(ProgressColumn):
 
 
 def libraries_root() -> Path:
-    exe = Path(sys.argv[0]).resolve()
-    if exe.suffix in (".exe",) or (not exe.suffix and exe.stat().st_mode & 0o111):
+    from .file_associations import _standalone_executable
+
+    exe = _standalone_executable()
+    if exe:
         return exe.parent / LIBRARIES_DIRNAME
     return Path(__file__).resolve().parent.parent / LIBRARIES_DIRNAME
 
@@ -84,11 +93,63 @@ def _normalize_repo_spec(spec: str) -> tuple[str, str]:
         else:
             repo_url = f"https://github.com/{DEFAULT_GITHUB_USER}/{cleaned}"
 
-    if repo_url.endswith(".git"):
-        repo_url = repo_url[:-4]
+    repo_url = repo_url.removesuffix(".git")
 
     repo_name = repo_url.rstrip("/").split("/")[-1]
     return repo_url, repo_name
+
+
+def _split_version_spec(spec: str) -> tuple[str, str | None]:
+    repo, separator, ref = spec.rpartition("@")
+    if not separator:
+        return spec, None
+    if not repo or not ref or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", ref) or ".." in ref:
+        raise ValueError(f"Invalid package version: {spec}")
+    return repo, ref
+
+
+def _archive_urls(repo_url: str, ref: str | None) -> list[str]:
+    base = repo_url.rstrip("/")
+    if ref is None:
+        return [base + "/archive/refs/heads/main.zip", base + "/archive/refs/heads/master.zip"]
+    if ref == "latest":
+        parsed = urllib.parse.urlsplit(base)
+        repo_path = parsed.path.removesuffix(".git").rstrip("/")
+        request = urllib.request.Request(
+            "https://github.com" + repo_path + "/tags",
+            headers={"User-Agent": "nox-package-manager"},
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            page = response.read().decode("utf-8")
+        class TagLinks(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.tags: list[str] = []
+
+            def handle_starttag(self, tag, attrs):
+                if tag != "a":
+                    return
+                href = dict(attrs).get("href") or ""
+                prefix = repo_path + "/releases/tag/"
+                if href.casefold().startswith(prefix.casefold()):
+                    name = urllib.parse.unquote(href[len(prefix):].split("?")[0])
+                    if name and name not in self.tags:
+                        self.tags.append(name)
+
+        links = TagLinks()
+        links.feed(page)
+        if not links.tags:
+            console.print("No Git tags found; using main or master.")
+            return _archive_urls(base, None)
+        ref = links.tags[0]
+    encoded = urllib.parse.quote(ref, safe="")
+    refs = [encoded]
+    if re.fullmatch(r"\d+(?:\.\d+)*", ref):
+        refs.append("v" + encoded)
+    return [
+        base + "/archive/refs/" + kind + "/" + value + ".zip"
+        for value in refs for kind in ("tags", "heads")
+    ]
 
 
 def _read_simple_config(path: Path) -> dict[str, str]:
@@ -117,7 +178,7 @@ def _read_simple_config(path: Path) -> dict[str, str]:
     try:
         for raw in path.read_text(encoding="utf-8").splitlines():
             line = _strip_inline_comment(raw).strip()
-            if not line or line.startswith("#") or line.startswith(";"):
+            if not line or line.startswith(("#", ";")):
                 continue
             if "=" in line:
                 key, value = line.split("=", 1)
@@ -140,7 +201,9 @@ def _parse_dependency_list(raw: str | None) -> list[str]:
 
 
 def _dependency_specs(meta: dict[str, str]) -> list[str]:
-    return _parse_dependency_list(meta.get("depends") or meta.get("dependencies") or meta.get("requires"))
+    return _parse_dependency_list(
+        meta.get("depends") or meta.get("dependencies") or meta.get("requires")
+    )
 
 
 def _maybe_read_text_ref(base_dir: Path, value: str | None) -> str | None:
@@ -241,7 +304,11 @@ def _validate_nox_version(meta: dict[str, str]) -> None:
     requires_raw = meta.get("nox_requires") or meta.get("nox-requires")
 
     if requires_raw:
-        parts = [part.strip() for part in requires_raw.replace(";", ",").split(",") if part.strip()]
+        parts = [
+            part.strip()
+            for part in requires_raw.replace(";", ",").split(",")
+            if part.strip()
+        ]
         for part in parts:
             if part.startswith(">="):
                 min_raw = part[2:].strip()
@@ -256,7 +323,8 @@ def _validate_nox_version(meta: dict[str, str]) -> None:
         exact = _parse_version_tuple(exact_raw)
         if exact and current != exact:
             raise RuntimeError(
-                f"Library requires Nox version {exact_raw}, current version is {current_raw}"
+                f"Library requires Nox version {exact_raw}, "
+                f"current version is {current_raw}"
             )
 
     if min_raw:
@@ -275,14 +343,26 @@ def _validate_nox_version(meta: dict[str, str]) -> None:
 
 
 def _download_with_progress(label: str, url: str, destination: Path) -> None:
-    req = urllib.request.Request(url, headers={"User-Agent": "nox-package-manager"})
-    with urllib.request.urlopen(req, timeout=30, context=_ctx) as resp:
+    parsed_url = urllib.parse.urlsplit(url)
+    if parsed_url.scheme.lower() != "https" or parsed_url.hostname != "github.com":
+        raise RuntimeError("Package downloads must use HTTPS URLs from github.com")
+
+    req = urllib.request.Request(  # noqa: S310, RUF100
+        url, headers={"User-Agent": "nox-package-manager"}
+    )
+    with urllib.request.urlopen(  # noqa: S310, RUF100
+        req, timeout=30, context=_ctx
+    ) as resp:
         total_header = resp.headers.get("Content-Length")
         total = int(total_header) if total_header and total_header.isdigit() else None
         with destination.open("wb") as f:
             if total is None:
                 progress = Progress(
-                    TextColumn("[bold yellow]Collecting[/bold yellow] [bold]{task.fields[label]}[/bold] [dim]-------------------------------------[/dim]"),
+                    TextColumn(
+                        "[bold yellow]Collecting[/bold yellow] "
+                        "[bold]{task.fields[label]}[/bold] "
+                        "[dim]-------------------------------------[/dim]"
+                    ),
                     _CurrentSizeColumn(),
                     _SpeedColumn(),
                     console=console,
@@ -290,7 +370,10 @@ def _download_with_progress(label: str, url: str, destination: Path) -> None:
                 )
             else:
                 progress = Progress(
-                    TextColumn("[bold yellow]Collecting[/bold yellow] [bold]{task.fields[label]}[/bold]"),
+                    TextColumn(
+                        "[bold yellow]Collecting[/bold yellow] "
+                        "[bold]{task.fields[label]}[/bold]"
+                    ),
                     BarColumn(bar_width=37),
                     DownloadColumn(),
                     TransferSpeedColumn(),
@@ -335,11 +418,16 @@ def _install_dependencies(
         _install_recursive(dep, seen, stack, session)
 
 
-def _install_recursive(spec: str, seen: set[str], stack: list[str], session: dict[str, object]) -> int:
+def _install_recursive(
+    spec: str, seen: set[str], stack: list[str], session: dict[str, object],
+    replace_existing: bool = False,
+    target_override: Path | None = None,
+) -> int:
     import shutil
     import zipfile
 
-    repo_url, repo_name = _normalize_repo_spec(spec)
+    repo_spec, ref = _split_version_spec(spec)
+    repo_url, repo_name = _normalize_repo_spec(repo_spec)
     _validate_library_name(repo_name, "repository name")
     stack_key = repo_url.lower()
     if stack_key in stack:
@@ -350,17 +438,23 @@ def _install_recursive(spec: str, seen: set[str], stack: list[str], session: dic
 
     libs_root = libraries_root()
     libs_root.mkdir(parents=True, exist_ok=True)
-    target_dir = libs_root / repo_name
+    target_dir = target_override or libs_root / repo_name
     tmp_root = libs_root / ".tmp"
     tmp_root.mkdir(parents=True, exist_ok=True)
     tmp_path = tmp_root / repo_name
 
-    if target_dir.exists():
+    if target_dir.exists() and ref and not replace_existing:
+        origin_file = target_dir / ".nox-origin"
+        recorded = origin_file.read_text(encoding="utf-8").strip() if origin_file.is_file() else ""
+        replace_existing = ref == "latest" or recorded.casefold() != f"{repo_url}@{ref}".casefold()
+
+    if target_dir.exists() and not replace_existing:
         seen.add(stack_key)
         display_name, version = _read_installed_meta(target_dir)
         suffix = f" ({version})" if version else ""
         console.print(
-            f"[green]Requirement already satisfied:[/green] [bold]{display_name}[/bold] "
+            f"[green]Requirement already satisfied:[/green] "
+            f"[bold]{display_name}[/bold] "
             f"[cyan]in[/cyan] [dim]{target_dir}[/dim]{suffix}"
         )
         return 0
@@ -369,10 +463,7 @@ def _install_recursive(spec: str, seen: set[str], stack: list[str], session: dic
         shutil.rmtree(tmp_path, ignore_errors=True)
 
     zip_path = tmp_root / f"{repo_name}.zip"
-    zip_urls = [
-        repo_url.rstrip("/") + "/archive/refs/heads/main.zip",
-        repo_url.rstrip("/") + "/archive/refs/heads/master.zip",
-    ]
+    zip_urls = _archive_urls(repo_url, ref)
 
     downloaded = False
     for url in zip_urls:
@@ -380,11 +471,11 @@ def _install_recursive(spec: str, seen: set[str], stack: list[str], session: dic
             _download_with_progress(repo_name, url, zip_path)
             downloaded = True
             break
-        except Exception:
+        except (OSError, urllib.error.URLError):
             continue
 
     if not downloaded:
-        raise RuntimeError("Failed to download repository (main/master not found)")
+        raise RuntimeError(f"Failed to download repository archive: {ref or 'main/master'}")
 
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
@@ -410,10 +501,18 @@ def _install_recursive(spec: str, seen: set[str], stack: list[str], session: dic
     _validate_library_name(display_name, ".nxinfo")
     _validate_nox_version(meta)
     _validate_entry_file(tmp_path, meta)
+    origin = repo_url + (f"@{ref}" if ref else "")
+    (tmp_path / ".nox-origin").write_text(origin + "\n", encoding="utf-8")
 
     stack.append(stack_key)
+    backup_root: Path | None = None
+    installed_new = False
     try:
+        if target_dir.exists():
+            backup_root = Path(tempfile.mkdtemp(prefix="backup-", dir=tmp_root))
+            shutil.move(str(target_dir), str(backup_root / target_dir.name))
         shutil.move(str(tmp_path), str(target_dir))
+        installed_new = True
         git_dir = target_dir / ".git"
         if git_dir.exists():
             shutil.rmtree(git_dir, ignore_errors=True)
@@ -425,7 +524,17 @@ def _install_recursive(spec: str, seen: set[str], stack: list[str], session: dic
         _install_dependencies(target_dir, meta, seen, stack, session)
         seen.add(stack_key)
         return 0
+    except Exception:
+        if installed_new:
+            shutil.rmtree(target_dir)
+        if backup_root and (backup_root / target_dir.name).exists():
+            shutil.move(str(backup_root / target_dir.name), str(target_dir))
+        raise
     finally:
+        if backup_root and backup_root.exists() and not any(backup_root.iterdir()):
+            backup_root.rmdir()
+        elif backup_root and backup_root.exists() and installed_new and stack_key in seen:
+            shutil.rmtree(backup_root)
         if tmp_path.exists():
             shutil.rmtree(tmp_path, ignore_errors=True)
         if stack and stack[-1] == stack_key:
@@ -447,15 +556,86 @@ def install(specs: str | list[str]) -> int:
     installed = session.get("installed", [])
     if isinstance(installed, list) and installed:
         names = ", ".join(name for name, _version in installed)
-        labels = ", ".join(_format_installed_label(name, version) for name, version in installed)
+        labels = ", ".join(
+            _format_installed_label(name, version) for name, version in installed
+        )
         console.print(f"[bold blue]Installing[/bold blue] [bold]{names}[/bold]")
         console.print()
         if bool(session.get("has_dependencies")):
             console.print("[bold magenta]Resolving dependencies ...[/bold magenta]")
             console.print()
-        console.print(f"[bold green]Successfully installed[/bold green] [bold]{labels}[/bold]")
+        console.print(
+            f"[bold green]Successfully installed[/bold green] [bold]{labels}[/bold]"
+        )
 
     return result
+
+
+def _installed_libraries() -> list[Path]:
+    root = libraries_root()
+    if not root.is_dir():
+        return []
+    return sorted(
+        (p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")
+         and (p / ".nxinfo").is_file()),
+        key=lambda p: p.name.casefold(),
+    )
+
+
+def _update_source(directory: Path, supplied: str | None = None) -> str:
+    origin_file = directory / ".nox-origin"
+    meta = _read_simple_config(directory / ".nxinfo")
+    source = supplied
+    if not source and origin_file.is_file():
+        source = origin_file.read_text(encoding="utf-8").strip()
+    if not source:
+        homepage = meta.get("homepage", "")
+        parsed = urllib.parse.urlsplit(homepage)
+        parts = [part for part in parsed.path.split("/") if part]
+        if parsed.hostname == "github.com" and len(parts) >= 2:
+            source = f"https://github.com/{parts[0]}/{parts[1].removesuffix('.git')}"
+    if not source:
+        raise RuntimeError("Repository unknown; use packages update NAME --source OWNER/REPO")
+    repo_spec, ref = _split_version_spec(source)
+    url, repo_name = _normalize_repo_spec(repo_spec)
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.hostname != "github.com" or parsed.scheme != "https":
+        raise RuntimeError("Package source must be a GitHub repository")
+    if repo_name.casefold() != directory.name.casefold():
+        raise RuntimeError(f"Repository {repo_name} does not match installed directory {directory.name}")
+    return url + (f"@{ref}" if ref else "")
+
+
+def update_packages(name: str, source: str | None = None) -> int:
+    libraries = _installed_libraries()
+    if name.casefold() == "all":
+        if source:
+            raise ValueError("--source can only be used with one package")
+    else:
+        libraries = [
+            p for p in libraries
+            if name.casefold() in {p.name.casefold(), _read_installed_meta(p)[0].casefold()}
+        ]
+        if not libraries:
+            raise RuntimeError(f"Library not found: {name}")
+        if len(libraries) > 1:
+            raise RuntimeError(f"Ambiguous library name: {name}")
+    if not libraries:
+        console.print(Text("No libraries installed.", style="yellow"))
+        return 0
+
+    failed = False
+    for directory in libraries:
+        try:
+            repo = _update_source(directory, source)
+            old_name, old_version = _read_installed_meta(directory)
+            _install_recursive(repo, set(), [], {}, replace_existing=True, target_override=directory)
+            _, new_version = _read_installed_meta(directory)
+            console.print(Text(f"Updated {old_name}: {old_version or '?'} -> {new_version or '?'}", style="green"))
+        except Exception as exc:  # Continue updating the remaining libraries.
+            failed = True
+            console.print(Text(f"Could not update {directory.name}: {exc}", style="red"))
+    return 1 if failed else 0
 
 
 def _find_installed_package_dir(name: str) -> Path:
@@ -484,7 +664,9 @@ def list_packages() -> int:
     if not libs_root.exists():
         console.print(Text("No libraries installed.", style="yellow"))
         return 0
-    items = [p.name for p in libs_root.iterdir() if p.is_dir() and not p.name.startswith(".")]
+    items = [
+        p.name for p in libs_root.iterdir() if p.is_dir() and not p.name.startswith(".")
+    ]
     if not items:
         console.print(Text("No libraries installed.", style="yellow"))
         return 0

@@ -1,10 +1,7 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
-from typing import Iterable, List
-
-from .tokens import Token, TokenType
 from .errors import NoxSyntaxError
-
+from .tokens import Token, TokenType
 
 KEYWORDS = {
     "true": TokenType.TRUE,
@@ -62,8 +59,8 @@ class Lexer:
         self.source = source
         self.bracket_depth = 0
 
-    def tokenize(self) -> List[Token]:
-        tokens: List[Token] = []
+    def tokenize(self) -> list[Token]:
+        tokens: list[Token] = []
         indent_stack = [0]
         lines = self.source.splitlines()
 
@@ -122,12 +119,12 @@ class Lexer:
 
     def _lex_line(
         self,
-        lines: List[str],
+        lines: list[str],
         line_index: int,
         line_no: int,
         indent: int,
-    ) -> tuple[List[Token], int, int, int]:
-        tokens: List[Token] = []
+    ) -> tuple[list[Token], int, int, int]:
+        tokens: list[Token] = []
         i = indent
         line = lines[line_index]
         length = len(line)
@@ -160,10 +157,16 @@ class Lexer:
                             chars.append(line[i])
                             i += 1
                     if i >= length:
-                        raise NoxSyntaxError("Unterminated string", current_line_no, start + 1)
+                        raise NoxSyntaxError(
+                            "Unterminated string", current_line_no, start + 1
+                        )
                     i += 1
-                    token_type = TokenType.FSTRING if prefix == "f" else TokenType.STRING
-                    tokens.append(Token(token_type, "".join(chars), current_line_no, start + 1))
+                    token_type = (
+                        TokenType.FSTRING if prefix == "f" else TokenType.STRING
+                    )
+                    tokens.append(
+                        Token(token_type, "".join(chars), current_line_no, start + 1)
+                    )
                     continue
 
                 if ch.isalpha() or ch == "_":
@@ -173,7 +176,7 @@ class Lexer:
                         i += 1
                     text = line[start:i]
                     tok_type = KEYWORDS.get(text, TokenType.IDENT)
-                    value = text if tok_type == TokenType.IDENT else text
+                    value = text
                     tokens.append(Token(tok_type, value, current_line_no, start + 1))
                     continue
 
@@ -187,15 +190,19 @@ class Lexer:
                         while i < length and line[i].isdigit():
                             i += 1
                     number_text = line[start:i]
-                    value = float(number_text) if "." in number_text else int(number_text)
-                    tokens.append(Token(TokenType.NUMBER, value, current_line_no, start + 1))
+                    value = (
+                        float(number_text) if "." in number_text else int(number_text)
+                    )
+                    tokens.append(
+                        Token(TokenType.NUMBER, value, current_line_no, start + 1)
+                    )
                     continue
 
                 if ch == '"':
                     if i + 2 < length and line[i : i + 3] == '"""':
                         start_col = i + 1
                         i += 3
-                        chars: List[str] = []
+                        chars: list[str] = []
                         while True:
                             if i + 2 < length and line[i : i + 3] == '"""':
                                 i += 3
@@ -205,7 +212,11 @@ class Lexer:
                                 current_index += 1
                                 current_line_no += 1
                                 if current_index >= len(lines):
-                                    raise NoxSyntaxError("Unterminated string", current_line_no - 1, start_col)
+                                    raise NoxSyntaxError(
+                                        "Unterminated string",
+                                        current_line_no - 1,
+                                        start_col,
+                                    )
                                 line = lines[current_index]
                                 length = len(line)
                                 i = 0
@@ -223,7 +234,9 @@ class Lexer:
                                 continue
                             chars.append(line[i])
                             i += 1
-                        tokens.append(Token(TokenType.STRING, "".join(chars), line_no, start_col))
+                        tokens.append(
+                            Token(TokenType.STRING, "".join(chars), line_no, start_col)
+                        )
                         continue
 
                     start = i
@@ -244,19 +257,28 @@ class Lexer:
                         chars.append(line[i])
                         i += 1
                     if i >= length or line[i] != '"':
-                        raise NoxSyntaxError("Unterminated string", current_line_no, start + 1)
+                        raise NoxSyntaxError(
+                            "Unterminated string", current_line_no, start + 1
+                        )
                     i += 1
-                    tokens.append(Token(TokenType.STRING, "".join(chars), current_line_no, start + 1))
+                    tokens.append(
+                        Token(
+                            TokenType.STRING, "".join(chars), current_line_no, start + 1
+                        )
+                    )
                     continue
-
 
                 if ch == "+":
                     if i + 1 < length and line[i + 1] == "+":
                         i += 2
-                        tokens.append(Token(TokenType.INCREMENT, "++", current_line_no, col))
+                        tokens.append(
+                            Token(TokenType.INCREMENT, "++", current_line_no, col)
+                        )
                     elif i + 1 < length and line[i + 1] == "=":
                         i += 2
-                        tokens.append(Token(TokenType.PLUS_EQ, "+=", current_line_no, col))
+                        tokens.append(
+                            Token(TokenType.PLUS_EQ, "+=", current_line_no, col)
+                        )
                     else:
                         i += 1
                         tokens.append(Token(TokenType.PLUS, "+", current_line_no, col))
@@ -264,7 +286,9 @@ class Lexer:
                 if ch == "-":
                     if i + 1 < length and line[i + 1] == "=":
                         i += 2
-                        tokens.append(Token(TokenType.MINUS_EQ, "-=", current_line_no, col))
+                        tokens.append(
+                            Token(TokenType.MINUS_EQ, "-=", current_line_no, col)
+                        )
                     else:
                         i += 1
                         tokens.append(Token(TokenType.MINUS, "-", current_line_no, col))
@@ -273,13 +297,19 @@ class Lexer:
                     if i + 1 < length and line[i + 1] == "*":
                         if i + 2 < length and line[i + 2] == "=":
                             i += 3
-                            tokens.append(Token(TokenType.POW_EQ, "**=", current_line_no, col))
+                            tokens.append(
+                                Token(TokenType.POW_EQ, "**=", current_line_no, col)
+                            )
                         else:
                             i += 2
-                            tokens.append(Token(TokenType.POW, "**", current_line_no, col))
+                            tokens.append(
+                                Token(TokenType.POW, "**", current_line_no, col)
+                            )
                     elif i + 1 < length and line[i + 1] == "=":
                         i += 2
-                        tokens.append(Token(TokenType.STAR_EQ, "*=", current_line_no, col))
+                        tokens.append(
+                            Token(TokenType.STAR_EQ, "*=", current_line_no, col)
+                        )
                     else:
                         i += 1
                         tokens.append(Token(TokenType.STAR, "*", current_line_no, col))
@@ -288,13 +318,21 @@ class Lexer:
                     if i + 1 < length and line[i + 1] == "/":
                         if i + 2 < length and line[i + 2] == "=":
                             i += 3
-                            tokens.append(Token(TokenType.FLOOR_DIV_EQ, "//=", current_line_no, col))
+                            tokens.append(
+                                Token(
+                                    TokenType.FLOOR_DIV_EQ, "//=", current_line_no, col
+                                )
+                            )
                         else:
                             i += 2
-                            tokens.append(Token(TokenType.FLOOR_DIV, "//", current_line_no, col))
+                            tokens.append(
+                                Token(TokenType.FLOOR_DIV, "//", current_line_no, col)
+                            )
                     elif i + 1 < length and line[i + 1] == "=":
                         i += 2
-                        tokens.append(Token(TokenType.SLASH_EQ, "/=", current_line_no, col))
+                        tokens.append(
+                            Token(TokenType.SLASH_EQ, "/=", current_line_no, col)
+                        )
                     else:
                         i += 1
                         tokens.append(Token(TokenType.SLASH, "/", current_line_no, col))
@@ -303,7 +341,9 @@ class Lexer:
                 if ch == "=":
                     if i + 1 < length and line[i + 1] == ">":
                         i += 2
-                        tokens.append(Token(TokenType.ARROW, "=>", current_line_no, col))
+                        tokens.append(
+                            Token(TokenType.ARROW, "=>", current_line_no, col)
+                        )
                     elif i + 1 < length and line[i + 1] == "=":
                         i += 2
                         tokens.append(Token(TokenType.EQEQ, "==", current_line_no, col))
@@ -313,7 +353,9 @@ class Lexer:
                     continue
                 if ch == "?" and i + 1 < length and line[i + 1] == "?":
                     i += 2
-                    tokens.append(Token(TokenType.NULL_COALESCE, "??", current_line_no, col))
+                    tokens.append(
+                        Token(TokenType.NULL_COALESCE, "??", current_line_no, col)
+                    )
                     continue
                 if ch == "!" and i + 1 < length and line[i + 1] == "=":
                     i += 2
@@ -323,10 +365,14 @@ class Lexer:
                     if i + 1 < length and line[i + 1] == "<":
                         if i + 2 < length and line[i + 2] == "=":
                             i += 3
-                            tokens.append(Token(TokenType.LSHIFT_EQ, "<<=", current_line_no, col))
+                            tokens.append(
+                                Token(TokenType.LSHIFT_EQ, "<<=", current_line_no, col)
+                            )
                         else:
                             i += 2
-                            tokens.append(Token(TokenType.LSHIFT, "<<", current_line_no, col))
+                            tokens.append(
+                                Token(TokenType.LSHIFT, "<<", current_line_no, col)
+                            )
                     elif i + 1 < length and line[i + 1] == "=":
                         i += 2
                         tokens.append(Token(TokenType.LTE, "<=", current_line_no, col))
@@ -338,10 +384,14 @@ class Lexer:
                     if i + 1 < length and line[i + 1] == ">":
                         if i + 2 < length and line[i + 2] == "=":
                             i += 3
-                            tokens.append(Token(TokenType.RSHIFT_EQ, ">>=", current_line_no, col))
+                            tokens.append(
+                                Token(TokenType.RSHIFT_EQ, ">>=", current_line_no, col)
+                            )
                         else:
                             i += 2
-                            tokens.append(Token(TokenType.RSHIFT, ">>", current_line_no, col))
+                            tokens.append(
+                                Token(TokenType.RSHIFT, ">>", current_line_no, col)
+                            )
                         continue
                     if i + 1 < length and line[i + 1] == "=":
                         i += 2
@@ -353,17 +403,31 @@ class Lexer:
                 if ch == "%":
                     if i + 1 < length and line[i + 1] == "=":
                         i += 2
-                        tokens.append(Token(TokenType.MODULO_EQ, "%=", current_line_no, col))
+                        tokens.append(
+                            Token(TokenType.MODULO_EQ, "%=", current_line_no, col)
+                        )
                     else:
                         i += 1
-                        tokens.append(Token(TokenType.MODULO, "%", current_line_no, col))
+                        tokens.append(
+                            Token(TokenType.MODULO, "%", current_line_no, col)
+                        )
                     continue
                 if ch in "&|^":
-                    token_type = {"&": TokenType.AMP, "|": TokenType.PIPE, "^": TokenType.CARET}[ch]
-                    eq_types = {"&": TokenType.AMP_EQ, "|": TokenType.PIPE_EQ, "^": TokenType.CARET_EQ}
+                    token_type = {
+                        "&": TokenType.AMP,
+                        "|": TokenType.PIPE,
+                        "^": TokenType.CARET,
+                    }[ch]
+                    eq_types = {
+                        "&": TokenType.AMP_EQ,
+                        "|": TokenType.PIPE_EQ,
+                        "^": TokenType.CARET_EQ,
+                    }
                     if i + 1 < length and line[i + 1] == "=":
                         i += 2
-                        tokens.append(Token(eq_types[ch], ch + "=", current_line_no, col))
+                        tokens.append(
+                            Token(eq_types[ch], ch + "=", current_line_no, col)
+                        )
                     else:
                         i += 1
                         tokens.append(Token(token_type, ch, current_line_no, col))
@@ -402,7 +466,9 @@ class Lexer:
                 if ch == ":":
                     if i + 1 < length and line[i + 1] == "=":
                         i += 2
-                        tokens.append(Token(TokenType.WALRUS, ":=", current_line_no, col))
+                        tokens.append(
+                            Token(TokenType.WALRUS, ":=", current_line_no, col)
+                        )
                     else:
                         i += 1
                         tokens.append(Token(TokenType.COLON, ":", current_line_no, col))
@@ -424,7 +490,9 @@ class Lexer:
                     tokens.append(Token(TokenType.AT, "@", current_line_no, col))
                     continue
 
-                raise NoxSyntaxError(f"Unexpected character '{ch}'", current_line_no, col)
+                raise NoxSyntaxError(
+                    f"Unexpected character '{ch}'", current_line_no, col
+                )
 
             break
 

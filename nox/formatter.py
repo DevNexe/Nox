@@ -1,19 +1,21 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .ast_nodes import (
     Assign,
-    AssignUnpack,
-    CompoundAssign,
     AssignAttr,
     AssignIndex,
+    AssignUnpack,
     Await,
     Binary,
     Break,
     Call,
     ClassDef,
+    CompareChain,
+    CompoundAssign,
+    Comprehension,
     Continue,
     Define,
     DictLiteral,
@@ -29,14 +31,18 @@ from .ast_nodes import (
     ListLiteral,
     Literal,
     Match,
+    NamedExpr,
     Param,
     Pass,
     Print,
     Program,
+    Raise,
     RepeatTimes,
     Return,
+    ScopeDecl,
     SetLiteral,
     Slice,
+    Starred,
     Stmt,
     StructDef,
     StructInit,
@@ -47,12 +53,6 @@ from .ast_nodes import (
     Var,
     While,
     With,
-    NamedExpr,
-    CompareChain,
-    Comprehension,
-    Starred,
-    ScopeDecl,
-    Raise,
     YieldStmt,
 )
 from .lexer import Lexer
@@ -92,7 +92,19 @@ class NoxFormatter:
     def _is_block_stmt(self, stmt: Stmt) -> bool:
         return isinstance(
             stmt,
-            (Define, ClassDef, StructDef, TraitDef, If, While, RepeatTimes, For, Match, Try, With),
+            (
+                Define,
+                ClassDef,
+                StructDef,
+                TraitDef,
+                If,
+                While,
+                RepeatTimes,
+                For,
+                Match,
+                Try,
+                With,
+            ),
         )
 
     def _stmt(self, stmt: Stmt, level: int) -> list[str]:
@@ -108,9 +120,19 @@ class NoxFormatter:
         if isinstance(stmt, CompoundAssign):
             return [f"{pref}{stmt.name} {stmt.op}= {self._expr(stmt.value)}"]
         if isinstance(stmt, AssignIndex):
-            return [f"{pref}{self._expr(stmt.target)}[{self._expr(stmt.index)}] = {self._expr(stmt.value)}"]
+            return [
+                (
+                    f"{pref}{self._expr(stmt.target)}[{self._expr(stmt.index)}] = "
+                    f"{self._expr(stmt.value)}"
+                )
+            ]
         if isinstance(stmt, AssignAttr):
-            return [f"{pref}{self._expr(stmt.target)}.{stmt.name} = {self._expr(stmt.value)}"]
+            return [
+                (
+                    f"{pref}{self._expr(stmt.target)}.{stmt.name} = "
+                    f"{self._expr(stmt.value)}"
+                )
+            ]
         if isinstance(stmt, Print):
             args = ", ".join(self._expr(v) for v in stmt.values)
             return [f"{pref}display({args})"]
@@ -132,7 +154,11 @@ class NoxFormatter:
                 return [f"{pref}connect {module} as {stmt.alias}"]
             return [f"{pref}connect {module}"]
         if isinstance(stmt, ImportFrom):
-            module = "".join(stmt.module) if stmt.module and stmt.module[0].startswith(".") else ".".join(stmt.module)
+            module = (
+                "".join(stmt.module)
+                if stmt.module and stmt.module[0].startswith(".")
+                else ".".join(stmt.module)
+            )
             names = []
             for name, alias in stmt.names:
                 if alias:
@@ -142,7 +168,9 @@ class NoxFormatter:
             return [f"{pref}from {module} import {', '.join(names)}"]
         if isinstance(stmt, With):
             items = stmt.items or [(stmt.expr, stmt.name)]
-            contents = ", ".join(f"{self._expr(expr)} as {name}" for expr, name in items)
+            contents = ", ".join(
+                f"{self._expr(expr)} as {name}" for expr, name in items
+            )
             head = "async with" if stmt.is_async else "with"
             lines = [f"{pref}{head} {contents}:"]
             lines.extend(self._block(stmt.body, level + 1))
@@ -150,8 +178,10 @@ class NoxFormatter:
         if isinstance(stmt, StructDef):
             lines = [f"{pref}struct {stmt.name}:"]
             if stmt.fields:
-                for field in stmt.fields:
-                    lines.append(f"{self.indent * (level + 1)}{field}: any")
+                for field_name in stmt.fields:
+                    lines.append(
+                        f"{self.indent * (level + 1)}{field_name}: any"
+                    )
             else:
                 lines.append(f"{self.indent * (level + 1)}pass")
             return lines
@@ -217,9 +247,17 @@ class NoxFormatter:
         if isinstance(stmt, ScopeDecl):
             return [f"{pref}{stmt.kind} {', '.join(stmt.names)}"]
         if isinstance(stmt, Raise):
-            return [f"{pref}raise" if stmt.value is None else f"{pref}raise {self._expr(stmt.value)}"]
+            return [
+                f"{pref}raise"
+                if stmt.value is None
+                else f"{pref}raise {self._expr(stmt.value)}"
+            ]
         if isinstance(stmt, YieldStmt):
-            return [f"{pref}yield" if stmt.value is None else f"{pref}yield {self._expr(stmt.value)}"]
+            return [
+                f"{pref}yield"
+                if stmt.value is None
+                else f"{pref}yield {self._expr(stmt.value)}"
+            ]
         if isinstance(stmt, Match):
             lines = [f"{pref}match {self._expr(stmt.value)}:"]
             for patterns, body in stmt.cases:
@@ -246,7 +284,9 @@ class NoxFormatter:
                 lines.extend(self._block(stmt.finally_body, level + 1))
             return lines
 
-        raise RuntimeError(f"Unsupported statement for formatter: {type(stmt).__name__}")
+        raise RuntimeError(
+            f"Unsupported statement for formatter: {type(stmt).__name__}"
+        )
 
     def _block(self, statements: list[Stmt], level: int) -> list[str]:
         if not statements:
@@ -287,17 +327,28 @@ class NoxFormatter:
             return f"({expr.name} := {self._expr(expr.value)})"
         if isinstance(expr, CompareChain):
             parts = [self._expr(expr.operands[0])]
-            for op, value in zip(expr.operators, expr.operands[1:]):
+            for op, value in zip(
+                expr.operators, expr.operands[1:], strict=False
+            ):
                 parts.extend((op, self._expr(value)))
             return " ".join(parts)
         if isinstance(expr, Comprehension):
-            head = f"{self._expr(expr.key)}: {self._expr(expr.value)}" if expr.kind == "dict" else self._expr(expr.value)
+            head = (
+                f"{self._expr(expr.key)}: {self._expr(expr.value)}"
+                if expr.kind == "dict"
+                else self._expr(expr.value)
+            )
             clauses = "".join(
                 f" {'async ' if is_async else ''}for {name} in {self._expr(iterable)}"
                 + "".join(f" if {self._expr(condition)}" for condition in filters)
                 for name, iterable, filters, is_async in expr.clauses
             )
-            delimiters = {"list": ("[", "]"), "set": ("{", "}"), "dict": ("{", "}"), "generator": ("(", ")")}
+            delimiters = {
+                "list": ("[", "]"),
+                "set": ("{", "}"),
+                "dict": ("{", "}"),
+                "generator": ("(", ")"),
+            }
             left, right = delimiters[expr.kind]
             return f"{left}{head}{clauses}{right}"
         if isinstance(expr, Lambda):
@@ -331,7 +382,9 @@ class NoxFormatter:
             parts = [self._expr(a) for a in expr.args]
             parts.extend(f"*{self._expr(a)}" for a in expr.star_args or [])
             parts.extend(f"**{self._expr(a)}" for a in expr.star_kwargs or [])
-            parts.extend(f"{name}={self._expr(value)}" for name, value in (expr.keywords or []))
+            parts.extend(
+                f"{name}={self._expr(value)}" for name, value in (expr.keywords or [])
+            )
             args = ", ".join(parts)
             return f"{callee}({args})"
         if isinstance(expr, GetAttr):
@@ -361,9 +414,13 @@ class NoxFormatter:
                 return f"({self._expr(expr.items[0])},)"
             return f"({', '.join(self._expr(i) for i in expr.items)})"
         if isinstance(expr, StructInit):
-            fields = ", ".join(f"{name}: {self._expr(value)}" for name, value in expr.fields)
+            fields = ", ".join(
+                f"{name}: {self._expr(value)}" for name, value in expr.fields
+            )
             return f"{expr.name}{{{fields}}}"
-        raise RuntimeError(f"Unsupported expression for formatter: {type(expr).__name__}")
+        raise RuntimeError(
+            f"Unsupported expression for formatter: {type(expr).__name__}"
+        )
 
     def _bin_prec(self, op: str) -> int:
         if op == "or":
@@ -484,4 +541,3 @@ def format_targets(targets: list[str]) -> FormatSummary:
         summary.formatted.append(path)
 
     return summary
-
