@@ -8,6 +8,8 @@ on:
 jobs:
   build-windows:
     runs-on: windows-latest
+    env:
+      NUITKA_CACHE_DIR: ${{ github.workspace }}/.nuitka-cache
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -16,19 +18,38 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+
+      - name: Cache Nuitka and C compiler
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.NUITKA_CACHE_DIR }}
+          key: nuitka-${{ runner.os }}-${{ runner.arch }}-py3.12-${{ github.sha }}
+          restore-keys: |
+            nuitka-${{ runner.os }}-${{ runner.arch }}-py3.12-
+            nuitka-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install dependencies
         run: pip install nuitka ordered-set rich zstandard
 
       - name: Build with Nuitka
-        run: >
-          python -m nuitka --onefile --standalone --assume-yes-for-downloads
-          --output-dir=dist --output-filename=nox.exe
-          --windows-icon-from-ico=nox/icon.ico
-          --include-package=nox --include-package=rich
-          --nofollow-import-to=numba
-          --include-data-files=nox/info.cfg=nox/info.cfg
-          --python-flag=-m nox
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          if ($ver -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { $ver = "0.1.0.0" }
+          python -m nuitka --onefile --assume-yes-for-downloads `
+            --output-dir=dist --output-filename=nox.exe `
+            --windows-icon-from-ico=nox/icon.ico `
+            --company-name="DevNexe" `
+            --product-name="Nox" `
+            --file-description="Nox Programming Language" `
+            --file-version=$ver `
+            --product-version=$ver `
+            --onefile-tempdir-spec="{CACHE_DIR}/{COMPANY}/{PRODUCT}/{VERSION}" `
+            --include-package=nox --include-package=rich `
+            --nofollow-import-to=numba `
+            --include-data-files=nox/info.cfg=nox/info.cfg `
+            --python-flag=-m nox
 
       - name: Prepare Release Folder
         shell: bash
@@ -50,6 +71,10 @@ jobs:
 
   build-linux:
     runs-on: ubuntu-latest
+    env:
+      NUITKA_CACHE_DIR: ${{ github.workspace }}/.nuitka-cache
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -58,21 +83,44 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+
+      - name: Cache Nuitka and C compiler
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.NUITKA_CACHE_DIR }}
+            ${{ env.CCACHE_DIR }}
+          key: nuitka-${{ runner.os }}-${{ runner.arch }}-py3.12-${{ github.sha }}
+          restore-keys: |
+            nuitka-${{ runner.os }}-${{ runner.arch }}-py3.12-
+            nuitka-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install dependencies
         run: |
           pip install nuitka ordered-set rich zstandard
           sudo apt-get update
-          sudo apt-get install -y patchelf libfuse2
+          sudo apt-get install -y patchelf libfuse2 ccache
 
       - name: Build with Nuitka
-        run: >
-          python -m nuitka --onefile --standalone --assume-yes-for-downloads
-          --output-dir=dist --output-filename=nox
-          --include-package=nox --include-package=rich
-          --nofollow-import-to=numba
-          --include-data-files=nox/info.cfg=nox/info.cfg
-          --python-flag=-m nox
+        shell: bash
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            VER="0.1.0.0"
+          fi
+          python -m nuitka --onefile --assume-yes-for-downloads \
+            --output-dir=dist --output-filename=nox \
+            --company-name="DevNexe" \
+            --product-name="Nox" \
+            --file-description="Nox Programming Language" \
+            --file-version="$VER" \
+            --product-version="$VER" \
+            --onefile-tempdir-spec="{CACHE_DIR}/{COMPANY}/{PRODUCT}/{VERSION}" \
+            --include-package=nox --include-package=rich \
+            --nofollow-import-to=numba \
+            --include-data-files=nox/info.cfg=nox/info.cfg \
+            --python-flag=-m nox
 
       - name: Prepare Release Folder
         run: |
@@ -89,4 +137,4 @@ jobs:
       - name: Upload to Release
         uses: softprops/action-gh-release@v2
         with:
-          files: nox_linux.tar.gz
+          files: nox_linux.tar.gz\
