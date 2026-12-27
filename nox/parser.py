@@ -63,6 +63,13 @@ from .lexer import Lexer
 from .tokens import Token, TokenType
 
 
+EXPECTED_ALIAS_NAME = "Expected alias name after 'as'"
+EXPECTED_TRAIT_NAME = "Expected trait name"
+EXPECTED_FIELD_NAME = "Expected field name"
+EXPECTED_FIELD_COLON = "Expected ':' after field name"
+EXPECTED_PARAMETER_NAME = "Expected parameter name"
+
+
 class Parser:
     def __init__(self, tokens: list[Token]) -> None:
         self.tokens = tokens
@@ -307,7 +314,7 @@ class Parser:
         alias = None
         if self._match(TokenType.AS):
             alias = self._consume(
-                TokenType.IDENT, "Expected alias name after 'as'"
+                TokenType.IDENT, EXPECTED_ALIAS_NAME
             ).value
         return ImportModule(module, alias)
 
@@ -319,7 +326,7 @@ class Parser:
         alias = None
         if self._match(TokenType.AS):
             alias = self._consume(
-                TokenType.IDENT, "Expected alias name after 'as'"
+                TokenType.IDENT, EXPECTED_ALIAS_NAME
             ).value
         names.append((name, alias))
         while self._match(TokenType.COMMA):
@@ -327,7 +334,7 @@ class Parser:
             alias = None
             if self._match(TokenType.AS):
                 alias = self._consume(
-                    TokenType.IDENT, "Expected alias name after 'as'"
+                    TokenType.IDENT, EXPECTED_ALIAS_NAME
                 ).value
             names.append((name, alias))
         return ImportFrom(module, names)
@@ -452,7 +459,7 @@ class Parser:
                     continue
                 if self._match(TokenType.IMPLEMENT):
                     trait_name = self._consume(
-                        TokenType.IDENT, "Expected trait name"
+                        TokenType.IDENT, EXPECTED_TRAIT_NAME
                     ).value
                     traits.append(trait_name)
                     continue
@@ -474,7 +481,7 @@ class Parser:
                     break
                 if self._match(TokenType.IMPLEMENT):
                     trait_name = self._consume(
-                        TokenType.IDENT, "Expected trait name"
+                        TokenType.IDENT, EXPECTED_TRAIT_NAME
                     ).value
                     traits.append(trait_name)
                     continue
@@ -525,8 +532,8 @@ class Parser:
             while not self._check(TokenType.DEDENT) and not self._is_at_end():
                 if self._match(TokenType.NEWLINE, TokenType.SEMICOLON):
                     continue
-                field_name = self._consume(TokenType.IDENT, "Expected field name").value
-                self._consume(TokenType.COLON, "Expected ':' after field name")
+                field_name = self._consume(TokenType.IDENT, EXPECTED_FIELD_NAME).value
+                self._consume(TokenType.COLON, EXPECTED_FIELD_COLON)
                 self._consume(TokenType.IDENT, "Expected type name")
                 self._consume(TokenType.NEWLINE, "Expected newline after field")
                 fields.append(field_name)
@@ -537,8 +544,8 @@ class Parser:
                     continue
                 if not self._check(TokenType.IDENT):
                     break
-                field_name = self._consume(TokenType.IDENT, "Expected field name").value
-                self._consume(TokenType.COLON, "Expected ':' after field name")
+                field_name = self._consume(TokenType.IDENT, EXPECTED_FIELD_NAME).value
+                self._consume(TokenType.COLON, EXPECTED_FIELD_COLON)
                 self._consume(TokenType.IDENT, "Expected type name")
                 fields.append(field_name)
                 if self._match(TokenType.SEMICOLON):
@@ -560,7 +567,7 @@ class Parser:
         return With(items[0][0], items[0][1], body, items, is_async)
 
     def _trait_stmt(self) -> Stmt:
-        name = self._consume(TokenType.IDENT, "Expected trait name").value
+        name = self._consume(TokenType.IDENT, EXPECTED_TRAIT_NAME).value
         self._consume(TokenType.COLON, "Expected ':' after trait name")
         self._consume(TokenType.NEWLINE, "Expected newline after ':'")
         self._consume(TokenType.INDENT, "Expected indented trait body")
@@ -574,12 +581,12 @@ class Parser:
                 ).value
                 self._consume(TokenType.LPAREN, "Expected '(' after method name")
                 if not self._check(TokenType.RPAREN):
-                    self._consume(TokenType.IDENT, "Expected parameter name")
+                    self._consume(TokenType.IDENT, EXPECTED_PARAMETER_NAME)
                     while self._match(TokenType.COMMA):
                         if self._match(TokenType.STAR):
-                            self._consume(TokenType.IDENT, "Expected parameter name")
+                            self._consume(TokenType.IDENT, EXPECTED_PARAMETER_NAME)
                             break
-                        self._consume(TokenType.IDENT, "Expected parameter name")
+                        self._consume(TokenType.IDENT, EXPECTED_PARAMETER_NAME)
                 self._consume(TokenType.RPAREN, "Expected ')' after parameters")
                 self._consume(TokenType.COLON, "Expected ':' after method signature")
                 self._block()
@@ -999,12 +1006,12 @@ class Parser:
                     raise NoxSyntaxError(
                         "Only one vararg parameter is allowed", token.line, token.column
                     )
-                name = self._consume(TokenType.IDENT, "Expected parameter name").value
+                name = self._consume(TokenType.IDENT, EXPECTED_PARAMETER_NAME).value
                 params.append(Param(name=name, default=None, is_vararg=True))
                 vararg_seen = True
                 kwonly = True
             else:
-                name = self._consume(TokenType.IDENT, "Expected parameter name").value
+                name = self._consume(TokenType.IDENT, EXPECTED_PARAMETER_NAME).value
                 annotation = None
                 if allow_annotations and self._match(TokenType.COLON):
                     annotation = self._consume(
@@ -1141,9 +1148,9 @@ class Parser:
                 self._skip_newlines()
                 if not self._check(TokenType.RBRACE):
                     field_name = self._consume(
-                        TokenType.IDENT, "Expected field name"
+                        TokenType.IDENT, EXPECTED_FIELD_NAME
                     ).value
-                    self._consume(TokenType.COLON, "Expected ':' after field name")
+                    self._consume(TokenType.COLON, EXPECTED_FIELD_COLON)
                     field_value = self._expression()
                     fields.append((field_name, field_value))
                     while self._match(TokenType.COMMA):
@@ -1151,9 +1158,9 @@ class Parser:
                         if self._check(TokenType.RBRACE):
                             break
                         field_name = self._consume(
-                            TokenType.IDENT, "Expected field name"
+                            TokenType.IDENT, EXPECTED_FIELD_NAME
                         ).value
-                        self._consume(TokenType.COLON, "Expected ':' after field name")
+                        self._consume(TokenType.COLON, EXPECTED_FIELD_COLON)
                         field_value = self._expression()
                         fields.append((field_name, field_value))
                 self._skip_newlines()

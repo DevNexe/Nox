@@ -12,7 +12,9 @@ from pathlib import Path
 
 logger = logging.getLogger("nox.install")
 
-_VERSION = re.compile(r"\bNox version:\s*v?(\d+(?:\.\d+)*)(?:\s+(alpha|beta|rc)(\d*)?)?", re.I)
+_VERSION = re.compile(r"\bNox version:\s*v?(\d+(?:\.\d+)*)(?:\s+(alpha|beta|rc)(\d*)?)?", re.IGNORECASE)
+REMOVED_PREFIX = "# removed: "
+
 _BEGIN = "# >>> Nox PATH >>>"
 _END = "# <<< Nox PATH <<<"
 
@@ -38,7 +40,7 @@ def _nox_version(executable: Path) -> tuple[tuple[int, ...], int, int] | None:
     try:
         result = subprocess.run(
             [str(executable.resolve()), "--version"], capture_output=True,
-            text=True, timeout=5, check=False,
+            text=True, timeout=30, check=False,
             env={**os.environ, "NOX_SKIP_INSTALL_REGISTRATION": "1"},
         )
     except (OSError, subprocess.SubprocessError, UnicodeError):
@@ -58,7 +60,8 @@ def _split_path(value: str) -> list[str]:
     return [part for part in value.split(os.pathsep) if part]
 
 
-def _updated_entries(entries: list[str], executable: Path, version: str) -> tuple[list[str], list[Path]]:
+def _updated_entries(entries: list[str], executable: Path, version: str,
+                     versions: dict[Path, tuple | None] | None = None) -> tuple[list[str], list[Path]]:
     directory = executable.parent
     name = "nox.exe" if os.name == "nt" else "nox"
     kept: list[str] = []
@@ -68,7 +71,16 @@ def _updated_entries(entries: list[str], executable: Path, version: str) -> tupl
         if _same_path(expanded, directory):
             continue
         candidate = expanded / name
-        if is_older_nox(candidate, version):
+        if versions is None:
+            older = is_older_nox(candidate, version)
+        else:
+            resolved = candidate.resolve()
+            if resolved not in versions:
+                versions[resolved] = _nox_version(resolved)
+            current = _version_key(version)
+            old = versions[resolved]
+            older = current is not None and old is not None and old < current
+        if older:
             removed.append(candidate.resolve())
         else:
             kept.append(entry)
@@ -77,7 +89,7 @@ def _updated_entries(entries: list[str], executable: Path, version: str) -> tupl
     return (kept + [str(directory)] if occupied else [str(directory)] + kept), removed
 
 
-def _windows_path(executable: Path, version: str) -> list[Path]:
+def _windows_path(executable: Path, version: str, versions: dict | None = None) -> list[Path]:
     import winreg
 
     with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, "Environment", 0,
@@ -86,7 +98,7 @@ def _windows_path(executable: Path, version: str) -> list[Path]:
             value, value_type = winreg.QueryValueEx(key, "Path")
         except FileNotFoundError:
             value, value_type = "", winreg.REG_EXPAND_SZ
-        entries, removed = _updated_entries(_split_path(value), executable, version)
+        entries, removed = _updated_entries(_split_path(value), executable, version, versions)
         updated = os.pathsep.join(entries)
         if updated != value:
             winreg.SetValueEx(key, "Path", 0, value_type, updated)
@@ -98,7 +110,7 @@ def _windows_path(executable: Path, version: str) -> list[Path]:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, machine_key) as key:
             machine_value, machine_type = winreg.QueryValueEx(key, "Path")
         machine_entries = _split_path(machine_value)
-        _, machine_removed = _updated_entries(machine_entries, executable, version)
+        _, machine_removed = _updated_entries(machine_entries, executable, version, versions)
         removed_paths = {os.path.normcase(str(p.parent)) for p in machine_removed}
         remaining = [
             entry for entry in machine_entries
@@ -137,27 +149,27 @@ def _notify_windows_environment() -> None:
         logger.debug("Could not broadcast environment change", exc_info=True)
 
 
-def _linux_path(executable: Path, version: str) -> list[Path]:
+def _linux_path(executable: Path, version: str, versions: dict | None = None) -> list[Path]:
     # Only edit our own managed block. Existing user shell configuration stays intact.
     updated_entries, removed = _updated_entries(
-        _split_path(os.environ.get("PATH", "")), executable, version
+        _split_path(os.environ.get("PATH", "")), executable, version, versions
     )
     append = updated_entries[-1] == str(executable.parent)
     profile = Path.home() / ".profile"
     original = profile.read_text(encoding="utf-8") if profile.exists() else ""
-    match = re.search(re.escape(_BEGIN) + r"\n.*?" + re.escape(_END) + r"\n?", original, re.S)
+    match = re.search(re.escape(_BEGIN) + r"\n.*?" + re.escape(_END) + r"\n?", original, re.DOTALL)
     previous = match.group(0) if match else ""
     # Remember previously removed directories across launches.
     old_dirs = []
     for line in previous.splitlines():
-        if line.startswith("# removed: "):
+        if line.startswith(REMOVED_PREFIX):
             try:
-                old_dirs.extend(shlex.split(line[len("# removed: "):]))
+                old_dirs.extend(shlex.split(line[len(REMOVED_PREFIX):]))
             except ValueError:
                 pass
     dirs = list(dict.fromkeys([*old_dirs, *(str(p.parent) for p in removed)]))
     directory = shlex.quote(str(executable.parent))
-    lines = [_BEGIN, "# removed: " + " ".join(shlex.quote(p) for p in dirs),
+    lines = [_BEGIN, REMOVED_PREFIX + " ".join(shlex.quote(p) for p in dirs),
              '_nox_old_ifs=$IFS', 'IFS=:', '_nox_new_path=',
              'for _nox_dir in $PATH; do', '    [ -n "$_nox_dir" ] || continue',
              '    case "$_nox_dir" in']
@@ -180,12 +192,13 @@ def _linux_path(executable: Path, version: str) -> list[Path]:
 def register_path(executable: Path, version: str) -> list[Path]:
     """Register a standalone executable for this user and return replaced Nox paths."""
     executable = executable.resolve()
+    versions: dict[Path, tuple | None] = {}
     if os.name == "nt":
-        removed = _windows_path(executable, version)
+        removed = _windows_path(executable, version, versions)
     elif sys.platform.startswith("linux"):
-        removed = _linux_path(executable, version)
+        removed = _linux_path(executable, version, versions)
     else:
         return []
-    entries, _ = _updated_entries(_split_path(os.environ.get("PATH", "")), executable, version)
+    entries, _ = _updated_entries(_split_path(os.environ.get("PATH", "")), executable, version, versions)
     os.environ["PATH"] = os.pathsep.join(entries)
     return removed

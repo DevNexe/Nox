@@ -709,7 +709,8 @@ def compile_nox_file(
     target.write_bytes(serialized)
     _logger.log(
         CORE_LEVEL,
-        "wrote bytecode file=%s format=versionless bytes=%d",
+        "wrote bytecode source=%s file=%s format=versionless bytes=%d",
+        source_path,
         target,
         len(serialized),
     )
@@ -724,6 +725,7 @@ def compile_nox_file(
 def is_noxc_current(
     source: str, source_path: str | Path, bytecode_path: str | Path
 ) -> bool:
+    _logger.log(CORE_LEVEL, "checking bytecode source=%s file=%s", source_path, bytecode_path)
     target = Path(bytecode_path)
     digest_file = target.with_suffix(target.suffix + ".sha256")
     if not target.exists() or not digest_file.exists():

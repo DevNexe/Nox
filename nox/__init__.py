@@ -2,11 +2,13 @@
 
 from pathlib import Path
 
+from .constants import INFO_FILENAME
+
 __all__ = ["ast_nodes", "bytecode", "interpreter", "lexer", "parser"]
 
 
 def _read_version() -> str:
-    info_path = Path(__file__).resolve().parent / "info.cfg"
+    info_path = Path(__file__).resolve().parent / INFO_FILENAME
     try:
         for raw in info_path.read_text(encoding="utf-8").splitlines():
             line = raw.strip()

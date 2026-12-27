@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .constants import SOURCE_GLOB
 from .ast_nodes import (
     Assign,
     AssignAttr,
@@ -510,7 +511,7 @@ def _collect_targets(path: Path) -> list[Path]:
     if path.is_file():
         return [path]
     if path.is_dir():
-        return sorted(p for p in path.rglob("*.nox") if p.is_file())
+        return sorted(p for p in path.rglob(SOURCE_GLOB) if p.is_file())
     return []
 
 

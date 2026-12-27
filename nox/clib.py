@@ -213,8 +213,6 @@ def _find_lib(base_path: str) -> str:
         return p.name
     return f"lib{p.name}.so"
 
-    raise FileNotFoundError(f"Cannot find C library for '{base_path}'")
-
 
 def _uint_ref(value: int = 0) -> Any:
     return ctypes.c_uint(int(value))

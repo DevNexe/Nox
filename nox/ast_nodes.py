@@ -165,7 +165,7 @@ class ClassDef(Stmt):
     methods: list[Define]
     parent: str | None = None
     parents: list[str] | None = None
-    traits: list[str] = None
+    traits: list[str] | None = None
 
 
 @dataclass
@@ -251,9 +251,9 @@ class Var(Expr):
 class Call(Expr):
     callee: Expr
     args: list[Expr]
-    keywords: list[tuple[str, Expr]] = None
-    star_args: list[Expr] = None
-    star_kwargs: list[Expr] = None
+    keywords: list[tuple[str, Expr]] | None = None
+    star_args: list[Expr] | None = None
+    star_kwargs: list[Expr] | None = None
 
 
 @dataclass

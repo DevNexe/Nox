@@ -103,6 +103,7 @@ Nox automatically looks for an entry point in this order: `__main__.nox` → `ma
 | `nox package list` | List installed packages |
 | `nox package install` | Install dependencies from `nox.toml` |
 | `nox package install <pkg>`| Install a specific package |
+| `nox package certs update` | Update the trusted CA bundle |
 | `nox init [directory]` | Create a project with `main.nox` and `nox.toml` |
 | `nox upgrade` | Update the standalone executable from GitHub releases |
 | `nox uninstall` | Remove this standalone executable and its registration |
@@ -127,6 +128,13 @@ New installations record their repository in `.nox-origin`. Older installations
 can use a GitHub `homepage` in `.nxinfo` or specify the repository once with
 `nox packages update <name> --source owner/repo`. Failed updates preserve the
 previous library. Updates replace local changes in the library directory.
+
+Nox uses a bundled CA certificate list together with the system trust store for
+verified HTTPS connections. The active bundle is stored in the user's Nox data
+directory, not the operating system's temporary directory: `%LOCALAPPDATA%\Nox\certificates\cacert.pem`
+on Windows, or `$XDG_DATA_HOME/Nox/certificates/cacert.pem` on Linux (defaulting
+to `~/.local/share/Nox/certificates/cacert.pem`). Run
+`nox package certs update` to refresh it over verified HTTPS.
 
 ### Project and runtime management
 

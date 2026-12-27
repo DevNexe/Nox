@@ -5,8 +5,8 @@ from __future__ import annotations
 import configparser
 import logging
 import os
-import shutil
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -14,9 +14,15 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from . import __version__
+from .debug import CORE_LEVEL
 from .install_path import _same_path, is_older_nox, register_path
 
 logger = logging.getLogger("nox.associations")
+
+SOURCE_ICON = "nox.png"
+BYTECODE_ICON = "noxc.png"
+DEFAULT_APPLICATIONS_SECTION = "Default Applications"
+ADDED_ASSOCIATIONS_SECTION = "Added Associations"
 
 APP_ID = "nox-lang"
 WINDOWS_MARKER_KEY = r"Software\Nox\Install"
@@ -24,12 +30,12 @@ WINDOWS_MARKER_NAME = "FileAssociationsInstalled"
 LINUX_MARKER_NAME = "file-associations-installed"
 
 FILE_TYPES = (
-    (".nox", "Nox.Source", "Nox source file", "nox.png", "nox-source", "text/x-nox"),
+    (".nox", "Nox.Source", "Nox source file", SOURCE_ICON, "nox-source", "text/x-nox"),
     (
         ".noxc",
         "Nox.Bytecode",
         "Nox bytecode file",
-        "noxc.png",
+        BYTECODE_ICON,
         "nox-bytecode",
         "application/x-nox-bytecode",
     ),
@@ -40,14 +46,30 @@ def _is_standalone() -> bool:
     if getattr(sys, "frozen", False):
         return True
     try:
-        _ = __compiled__  # type: ignore[name-defined]  # noqa: F821
+        _ = __compiled__  # type: ignore[name-defined]
     except NameError:
         return False
     return True
 
 
 def _icon_source(name: str) -> Path:
-    return Path(__file__).resolve().parent / "icons" / name
+    source = Path(__file__).resolve().parent / "icons" / name
+    if source.is_file():
+        return source
+    # Onefile builds may omit data files. Keep association icons available
+    # through the compiled Python module in that case.
+    import base64
+
+    from .embedded_icons import ICONS
+
+    if name not in ICONS:
+        raise FileNotFoundError(f"Unknown Nox icon: {name}")
+    target = _app_data_dir() / "icons" / "embedded" / name
+    data = base64.b64decode(ICONS[name])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.is_file() or target.read_bytes() != data:
+        target.write_bytes(data)
+    return target
 
 
 def _app_data_dir() -> Path:
@@ -166,8 +188,8 @@ def _can_update_command(command: str | None, executable: Path) -> bool:
 def _register_windows(executable: Path) -> bool:
     import winreg
 
-    source_png = _icon_source("nox.png")
-    bytecode_png = _icon_source("noxc.png")
+    source_png = _icon_source(SOURCE_ICON)
+    bytecode_png = _icon_source(BYTECODE_ICON)
     icon_dir = _app_data_dir() / "icons"
     source_ico = icon_dir / "nox.ico"
     bytecode_ico = icon_dir / "noxc.ico"
@@ -278,8 +300,8 @@ def _register_linux(executable: Path) -> bool:
             ):
                 return False
 
-    source_icon = _icon_source("nox.png")
-    bytecode_icon = _icon_source("noxc.png")
+    source_icon = _icon_source(SOURCE_ICON)
+    bytecode_icon = _icon_source(BYTECODE_ICON)
     icons = {
         "nox-app": source_icon,
         "nox-source": source_icon,
@@ -339,23 +361,23 @@ def _register_linux(executable: Path) -> bool:
     if mimeapps_path.is_file():
         mimeapps.read(mimeapps_path, encoding="utf-8")
     changed = False
-    if not mimeapps.has_section("Default Applications"):
-        mimeapps.add_section("Default Applications")
-    if not mimeapps.has_section("Added Associations"):
-        mimeapps.add_section("Added Associations")
+    if not mimeapps.has_section(DEFAULT_APPLICATIONS_SECTION):
+        mimeapps.add_section(DEFAULT_APPLICATIONS_SECTION)
+    if not mimeapps.has_section(ADDED_ASSOCIATIONS_SECTION):
+        mimeapps.add_section(ADDED_ASSOCIATIONS_SECTION)
     for _extension, _prog_id, _description, _png, _icon_name, mime_type in FILE_TYPES:
-        current = mimeapps.get("Default Applications", mime_type, fallback="")
+        current = mimeapps.get(DEFAULT_APPLICATIONS_SECTION, mime_type, fallback="")
         default_ids = [item for item in current.split(";") if item]
         if default_ids and default_ids[0] != f"{APP_ID}.desktop":
             continue
         if not current.strip("; "):
-            mimeapps.set("Default Applications", mime_type, f"{APP_ID}.desktop;")
+            mimeapps.set(DEFAULT_APPLICATIONS_SECTION, mime_type, f"{APP_ID}.desktop;")
             changed = True
-        added = mimeapps.get("Added Associations", mime_type, fallback="")
+        added = mimeapps.get(ADDED_ASSOCIATIONS_SECTION, mime_type, fallback="")
         ids = [item for item in added.split(";") if item]
         if f"{APP_ID}.desktop" not in ids:
             ids.append(f"{APP_ID}.desktop")
-            mimeapps.set("Added Associations", mime_type, ";".join(ids) + ";")
+            mimeapps.set(ADDED_ASSOCIATIONS_SECTION, mime_type, ";".join(ids) + ";")
             changed = True
     if changed:
         with mimeapps_path.open("w", encoding="utf-8") as file:
@@ -377,9 +399,9 @@ def register_file_associations_on_first_launch() -> bool:
             return _register_windows(executable)
         if sys.platform.startswith("linux"):
             return _register_linux(executable)
-    except Exception as exc:  # noqa: BLE001 - optional registration must not prevent startup
+    except Exception as exc:
         # Association failure must not prevent the interpreter from starting.
-        logger.warning("Could not register Nox file associations: %s", exc)
+        logger.log(CORE_LEVEL, "Could not register Nox file associations: %s", exc, exc_info=True)
     return False
 
 

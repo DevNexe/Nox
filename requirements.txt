@@ -2,3 +2,4 @@ rich
 pcpp
 pycparser
 cffi
+certifi

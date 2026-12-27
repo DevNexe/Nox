@@ -7,6 +7,9 @@ import sys
 from pathlib import Path
 
 
+CLANG_CPP = "clang++"
+
+
 def _find_cl() -> str | None:
     import os
 
@@ -39,15 +42,15 @@ def _find_cl() -> str | None:
 
 def _find_compiler(is_cpp: bool = False) -> str | None:
     if sys.platform == "win32":
-        candidates = ["g++", "clang++"] if is_cpp else ["gcc", "clang"]
+        candidates = ["g++", CLANG_CPP] if is_cpp else ["gcc", "clang"]
         for cc in candidates:
             if shutil.which(cc):
                 return cc
         return _find_cl()
     elif sys.platform == "darwin":
-        candidates = ["clang++", "g++"] if is_cpp else ["clang", "gcc", "cc"]
+        candidates = [CLANG_CPP, "g++"] if is_cpp else ["clang", "gcc", "cc"]
     else:
-        candidates = ["g++", "clang++"] if is_cpp else ["gcc", "clang", "cc"]
+        candidates = ["g++", CLANG_CPP] if is_cpp else ["gcc", "clang", "cc"]
 
     for cc in candidates:
         if shutil.which(cc):

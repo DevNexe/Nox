@@ -1,0 +1,11 @@
+"""Shared names used by Nox tools and runtime."""
+
+INFO_FILENAME = "info.cfg"
+LIBRARY_METADATA_FILENAME = ".nxinfo"
+LIBRARY_ORIGIN_FILENAME = ".nox-origin"
+MODULE_INIT_FILENAME = "__init__.nox"
+MODULE_SCOPE = "<module>"
+SOURCE_GLOB = "*.nox"
+STYLE_ERROR = "bold red"
+STYLE_SUCCESS = "bold green"
+STYLE_ACCENT = "bold cyan"

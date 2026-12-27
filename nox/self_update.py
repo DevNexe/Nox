@@ -17,11 +17,12 @@ from urllib.parse import quote, unquote, urlsplit
 
 from . import __version__
 from .file_associations import _standalone_executable
+from .tls import create_ssl_context
 
 RELEASES_URL = "https://github.com/devnexe/nox/releases"
 MAX_ARCHIVE = 256 * 1024 * 1024
 MAX_EXECUTABLE = 512 * 1024 * 1024
-_TAG = re.compile(r"v?(\d+(?:\.\d+)*)(?:[- .]?(alpha|beta|rc)[. -]?(\d*))?", re.I)
+_TAG = re.compile(r"v?(\d+(?:\.\d+)*)(?:[- .]?(alpha|beta|rc)[. -]?(\d*))?", re.IGNORECASE)
 
 
 def release_version(value: str) -> tuple[tuple[int, ...], int, int] | None:
@@ -57,13 +58,19 @@ def find_release(include_prerelease: bool = False) -> dict | None:
                 if tag == "a" and href.startswith(prefix):
                     self.tags.add(unquote(href[len(prefix):].split("?")[0]))
 
-        with urllib.request.urlopen(_request(RELEASES_URL), timeout=20) as response:
+        with urllib.request.urlopen(
+            _request(RELEASES_URL), timeout=20, context=create_ssl_context()
+        ) as response:
             page = response.read().decode("utf-8")
         links = ReleaseLinks()
         links.feed(page)
         tags = links.tags
     else:
-        with urllib.request.urlopen(_request(RELEASES_URL + "/latest"), timeout=20) as response:
+        with urllib.request.urlopen(
+            _request(RELEASES_URL + "/latest"),
+            timeout=20,
+            context=create_ssl_context(),
+        ) as response:
             path = urlsplit(response.geturl()).path
         if not path.startswith(prefix):
             raise ValueError("GitHub did not return a Nox release")
@@ -100,7 +107,9 @@ def _stage_update(release: dict, target: Path) -> Path:
         raise ValueError("Unexpected release download URL")
     digest = hashlib.sha256()
     with tempfile.TemporaryFile() as archive:
-        with urllib.request.urlopen(_request(url), timeout=60) as response:
+        with urllib.request.urlopen(
+            _request(url), timeout=60, context=create_ssl_context()
+        ) as response:
             if not response.geturl().startswith("https://"):
                 raise ValueError("Release download did not use HTTPS")
             total = 0

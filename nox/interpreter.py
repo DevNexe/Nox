@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import ssl as _ssl
 import sys
 import threading
 import urllib.error
@@ -15,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from .constants import LIBRARY_METADATA_FILENAME, MODULE_INIT_FILENAME, MODULE_SCOPE
 from .ast_nodes import (
     Assert,
     Assign,
@@ -90,12 +90,9 @@ from .errors import (
     StackFrame,
 )
 from .jit import NUMBA_AVAILABLE, jit  # noqa: F401 - public compatibility export
+from .tls import create_ssl_context
 
 _vm_logger = logging.getLogger("nox.vm")
-
-_ssl_ctx = _ssl.create_default_context()
-_ssl_ctx.check_hostname = False
-_ssl_ctx.verify_mode = _ssl.CERT_NONE
 
 
 def _walk_stmt(node: Any):
@@ -212,8 +209,8 @@ def _read_simple_config(path: Path) -> dict[str, str]:
 class Environment:
     values: dict[str, Any]
     parent: Environment | None = None
-    global_names: set[str] = None
-    nonlocal_names: set[str] = None
+    global_names: set[str] | None = None
+    nonlocal_names: set[str] | None = None
 
     def get(self, name: str) -> Any:
         if name in (self.global_names or set()):
@@ -298,8 +295,8 @@ class Class:
     name: str
     methods: dict[str, Function]
     parent: Class | None = None
-    parents: list[Class] = None
-    traits: list[str] = None
+    parents: list[Class] | None = None
+    traits: list[str] | None = None
 
     def call(
         self,
@@ -330,7 +327,7 @@ class Class:
 @dataclass
 class Instance:
     klass: Class
-    fields: dict[str, Any] = None
+    fields: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.fields is None:
@@ -475,7 +472,7 @@ class StructType:
     name: str
     fields: list[str]
 
-    def call(self, interpreter: Interpreter, args: list[Any]) -> Any:
+    def call(self, _interpreter: Interpreter, args: list[Any]) -> Any:
         if args:
             raise RuntimeError("Struct constructor does not take positional args")
         return StructInstance(self)
@@ -484,7 +481,7 @@ class StructType:
 @dataclass
 class StructInstance:
     struct: StructType
-    fields: dict[str, Any] = None
+    fields: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.fields is None:
@@ -763,7 +760,7 @@ class Interpreter:
         _vm_logger.log(
             CORE_LEVEL,
             "dispatch file=%s statements=%d bytecode_enabled=%s",
-            self.current_file or "<module>",
+            self.current_file or MODULE_SCOPE,
             len(program.statements),
             self.use_bytecode,
         )
@@ -773,12 +770,12 @@ class Interpreter:
                 _vm_logger.log(
                     CORE_LEVEL,
                     "compiled file=%s instructions=%d constants=%d functions=%d",
-                    self.current_file or "<module>",
+                    self.current_file or MODULE_SCOPE,
                     len(code.instructions),
                     len(code.consts),
                     len(code.functions),
                 )
-            except Exception as exc:  # noqa: BLE001 - VM fallback reports failures through the debug logger
+            except NotImplementedError as exc:
                 _vm_logger.log(
                     CORE_LEVEL,
                     "VM cannot compile this action (%s); falling back to AST",
@@ -817,7 +814,7 @@ class Interpreter:
 
         for stmt in program.statements:
             _vm_logger.log(
-                CORE_LEVEL, "engine=ast file=%s", self.current_file or "<module>"
+                CORE_LEVEL, "engine=ast file=%s", self.current_file or MODULE_SCOPE
             )
             self._exec_with_loc(stmt)
 
@@ -1172,15 +1169,13 @@ class Interpreter:
                     else:
                         error_type = self._eval(error_type_expr)
                         original = getattr(ex, "original_exception", ex)
-                        matches = (
-                            (
+                        matches = False
+                        if isinstance(error_type, type):
+                            matches = (
                                 isinstance(original, error_type)
                                 or getattr(ex, "display_name", None)
                                 == getattr(error_type, "__name__", None)
                             )
-                            if isinstance(error_type, type)
-                            else False
-                        )
                     if matches:
                         if error_name:
                             self.env.set(
@@ -1225,7 +1220,7 @@ class Interpreter:
         _vm_logger.log(
             CORE_LEVEL,
             "AST file=%s line=%s column=%s statement=%s",
-            self.current_file or "<module>",
+            self.current_file or MODULE_SCOPE,
             line,
             column,
             type(stmt).__name__,
@@ -1276,7 +1271,7 @@ class Interpreter:
         _vm_logger.log(
             CORE_LEVEL,
             "AST file=%s line=%s column=%s expression=%s",
-            self.current_file or "<module>",
+            self.current_file or MODULE_SCOPE,
             getattr(expr, "line", None),
             getattr(expr, "column", None),
             type(expr).__name__,
@@ -1765,7 +1760,7 @@ class Interpreter:
         )
         try:
             with urllib.request.urlopen(  # noqa: S310, RUF100
-                req, timeout=float(timeout), context=_ssl_ctx
+                req, timeout=float(timeout), context=create_ssl_context()
             ) as resp:
                 raw = resp.read()
                 text = raw.decode("utf-8", errors="replace")
@@ -1984,7 +1979,7 @@ class Interpreter:
                         error_name = getattr(exc, "display_name", type(exc).__name__)
                         if isinstance(exc, NoxRuntimeError) and exc.stack:
                             frame = exc.stack[-1]
-                            error_file = frame.file or "<module>"
+                            error_file = frame.file or MODULE_SCOPE
                             error_line = (
                                 frame.line if frame.line is not None else exc.line
                             )
@@ -2000,7 +1995,7 @@ class Interpreter:
                                 if frame and frame.file
                                 else str(interpreter.current_file)
                                 if interpreter.current_file
-                                else "<module>"
+                                else MODULE_SCOPE
                             )
                             error_line = (
                                 frame.line
@@ -2013,7 +2008,7 @@ class Interpreter:
                         print("Traceback:", file=_sys.__stdout__)
                         line_label = str(error_line) if error_line is not None else "?"
                         scope_label = (
-                            f" in {scope}" if scope and scope != "<module>" else ""
+                            f" in {scope}" if scope and scope != MODULE_SCOPE else ""
                         )
                         print(
                             f"  Error in {error_file} at line "
@@ -2021,7 +2016,7 @@ class Interpreter:
                             file=_sys.__stdout__,
                         )
 
-                        if error_line is not None and error_file != "<module>":
+                        if error_line is not None and error_file != MODULE_SCOPE:
                             try:
                                 source_lines = (
                                     Path(error_file)
@@ -2083,7 +2078,7 @@ class Interpreter:
             def do_POST(self) -> None:
                 self._handle()
 
-            def log_message(self, format: str, *args: Any) -> None:
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, ARG002
                 return
 
         with socketserver.TCPServer(("", port), Handler) as httpd:
@@ -2395,7 +2390,7 @@ class Interpreter:
         line = getattr(call_expr, "line", None)
         column = getattr(call_expr, "column", None)
         file_name = function.file or (
-            str(self.current_file) if self.current_file is not None else "<module>"
+            str(self.current_file) if self.current_file is not None else MODULE_SCOPE
         )
         self.call_stack.append(StackFrame(file_name, line, column, function.name))
         if method_owner is not None:
@@ -2417,7 +2412,7 @@ class Interpreter:
         line = getattr(call_expr, "line", None)
         column = getattr(call_expr, "column", None)
         file_name = (
-            str(self.current_file) if self.current_file is not None else "<module>"
+            str(self.current_file) if self.current_file is not None else MODULE_SCOPE
         )
         self.call_stack.append(StackFrame(file_name, line, column, klass.name))
         try:
@@ -2441,14 +2436,14 @@ class Interpreter:
     def _build_stack(self, line: int | None, column: int | None) -> list[StackFrame]:
         frames: list[StackFrame] = []
         file_name = (
-            str(self.current_file) if self.current_file is not None else "<module>"
+            str(self.current_file) if self.current_file is not None else MODULE_SCOPE
         )
         frames.append(
             StackFrame(
                 file_name,
                 self.module_line or line,
                 self.module_column or column,
-                "<module>",
+                MODULE_SCOPE,
             )
         )
         frames.extend(self.call_stack)
@@ -2482,7 +2477,7 @@ class Interpreter:
             tokens = Lexer(source).tokenize()
             program = Parser(tokens).parse()
         except NoxSyntaxError as exc:
-            stack = [StackFrame(str(module_path), exc.line, exc.column, "<module>")]
+            stack = [StackFrame(str(module_path), exc.line, exc.column, MODULE_SCOPE)]
             raise NoxRuntimeError(str(exc), exc.line, exc.column, stack=stack) from None
 
         module_env = Environment(values=dict(self.builtins))
@@ -2514,23 +2509,23 @@ class Interpreter:
                     relative_base.joinpath(*relative_parts).with_suffix(".nox")
                 )
                 candidates.append(
-                    relative_base.joinpath(*relative_parts) / "__init__.nox"
+                    relative_base.joinpath(*relative_parts) / MODULE_INIT_FILENAME
                 )
             else:
-                candidates.append(relative_base / "__init__.nox")
+                candidates.append(relative_base / MODULE_INIT_FILENAME)
             return next(
                 (candidate for candidate in candidates if candidate.exists()), None
             )
 
         candidates.append(base_dir.joinpath(*module_parts).with_suffix(".nox"))
-        candidates.append(base_dir.joinpath(*module_parts) / "__init__.nox")
+        candidates.append(base_dir.joinpath(*module_parts) / MODULE_INIT_FILENAME)
 
         libs_root = _get_libraries_root()
 
         if libs_root.exists():
             lib_root = libs_root / module_parts[0]
             if len(module_parts) == 1:
-                nxinfo = lib_root / ".nxinfo"
+                nxinfo = lib_root / LIBRARY_METADATA_FILENAME
                 if nxinfo.exists():
                     meta = _read_simple_config(nxinfo)
                     entry = meta.get("entry")
@@ -2538,11 +2533,11 @@ class Interpreter:
                         candidates.append(lib_root / entry)
                 candidates.append(lib_root / f"{module_parts[0]}.nox")
                 candidates.append(lib_root / "main.nox")
-                candidates.append(lib_root / "__init__.nox")
+                candidates.append(lib_root / MODULE_INIT_FILENAME)
             else:
                 tail = module_parts[1:]
                 candidates.append(lib_root.joinpath(*tail).with_suffix(".nox"))
-                candidates.append(lib_root.joinpath(*tail) / "__init__.nox")
+                candidates.append(lib_root.joinpath(*tail) / MODULE_INIT_FILENAME)
 
         for path in candidates:
             if path.exists():

@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import re
-import ssl as _ssl
-import sys
 import shutil
 import tempfile
-from html.parser import HTMLParser
 import urllib.error
 import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
 from pathlib import Path
 
 from rich.console import Console
@@ -24,9 +22,10 @@ from rich.progress import (
 )
 from rich.text import Text
 
-_ctx = _ssl.create_default_context()
-_ctx.check_hostname = False
-_ctx.verify_mode = _ssl.CERT_NONE
+from .constants import INFO_FILENAME, LIBRARY_METADATA_FILENAME, LIBRARY_ORIGIN_FILENAME, STYLE_ACCENT
+from .tls import create_ssl_context
+
+NO_LIBRARIES_MESSAGE = "No libraries installed."
 
 DEFAULT_GITHUB_USER = "devnexe-alt"
 LIBRARIES_DIRNAME = "Libraries"
@@ -40,9 +39,9 @@ def _create_console() -> Console:
     force_ascii = os.getenv("Nox_ASCII", "").lower() in {"1", "true", "yes"}
     if force_ascii:
         return Console(
-            legacy_windows=True, force_terminal=True, color_system="standard"
+            legacy_windows=False, force_terminal=True, color_system="standard"
         )
-    return Console(force_terminal=True, color_system="truecolor")
+    return Console(legacy_windows=False, force_terminal=True, color_system="truecolor")
 
 
 console = _create_console()
@@ -119,7 +118,9 @@ def _archive_urls(repo_url: str, ref: str | None) -> list[str]:
             "https://github.com" + repo_path + "/tags",
             headers={"User-Agent": "nox-package-manager"},
         )
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(
+            request, timeout=30, context=create_ssl_context()
+        ) as response:
             page = response.read().decode("utf-8")
         class TagLinks(HTMLParser):
             def __init__(self):
@@ -139,7 +140,7 @@ def _archive_urls(repo_url: str, ref: str | None) -> list[str]:
         links = TagLinks()
         links.feed(page)
         if not links.tags:
-            console.print("No Git tags found; using main or master.")
+            console.print(Text("No Git tags found; using main or master.", style="yellow"))
             return _archive_urls(base, None)
         ref = links.tags[0]
     encoded = urllib.parse.quote(ref, safe="")
@@ -276,7 +277,7 @@ def _parse_version_tuple(raw: str) -> tuple[int, ...]:
 
 
 def _current_nox_version() -> str:
-    info_path = Path(__file__).resolve().parent / "info.cfg"
+    info_path = Path(__file__).resolve().parent / INFO_FILENAME
     meta = _read_simple_config(info_path)
     return meta.get("version", "unknown")
 
@@ -351,7 +352,7 @@ def _download_with_progress(label: str, url: str, destination: Path) -> None:
         url, headers={"User-Agent": "nox-package-manager"}
     )
     with urllib.request.urlopen(  # noqa: S310, RUF100
-        req, timeout=30, context=_ctx
+        req, timeout=30, context=create_ssl_context()
     ) as resp:
         total_header = resp.headers.get("Content-Length")
         total = int(total_header) if total_header and total_header.isdigit() else None
@@ -398,7 +399,7 @@ def _format_installed_label(name: str, version: str | None) -> str:
 
 
 def _read_installed_meta(target_dir: Path) -> tuple[str, str | None]:
-    meta = _read_simple_config(target_dir / ".nxinfo")
+    meta = _read_simple_config(target_dir / LIBRARY_METADATA_FILENAME)
     return meta.get("name") or target_dir.name, meta.get("version")
 
 
@@ -423,7 +424,6 @@ def _install_recursive(
     replace_existing: bool = False,
     target_override: Path | None = None,
 ) -> int:
-    import shutil
     import zipfile
 
     repo_spec, ref = _split_version_spec(spec)
@@ -444,7 +444,7 @@ def _install_recursive(
     tmp_path = tmp_root / repo_name
 
     if target_dir.exists() and ref and not replace_existing:
-        origin_file = target_dir / ".nox-origin"
+        origin_file = target_dir / LIBRARY_ORIGIN_FILENAME
         recorded = origin_file.read_text(encoding="utf-8").strip() if origin_file.is_file() else ""
         replace_existing = ref == "latest" or recorded.casefold() != f"{repo_url}@{ref}".casefold()
 
@@ -490,7 +490,7 @@ def _install_recursive(
         if zip_path.exists():
             zip_path.unlink(missing_ok=True)
 
-    nxinfo = tmp_path / ".nxinfo"
+    nxinfo = tmp_path / LIBRARY_METADATA_FILENAME
     if not nxinfo.exists():
         shutil.rmtree(tmp_path, ignore_errors=True)
         raise RuntimeError("Not a Nox library: .nxinfo not found")
@@ -498,11 +498,11 @@ def _install_recursive(
     meta = _read_simple_config(nxinfo)
     display_name = meta.get("name") or repo_name
     version = meta.get("version")
-    _validate_library_name(display_name, ".nxinfo")
+    _validate_library_name(display_name, LIBRARY_METADATA_FILENAME)
     _validate_nox_version(meta)
     _validate_entry_file(tmp_path, meta)
     origin = repo_url + (f"@{ref}" if ref else "")
-    (tmp_path / ".nox-origin").write_text(origin + "\n", encoding="utf-8")
+    (tmp_path / LIBRARY_ORIGIN_FILENAME).write_text(origin + "\n", encoding="utf-8")
 
     stack.append(stack_key)
     backup_root: Path | None = None
@@ -577,14 +577,14 @@ def _installed_libraries() -> list[Path]:
         return []
     return sorted(
         (p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")
-         and (p / ".nxinfo").is_file()),
+         and (p / LIBRARY_METADATA_FILENAME).is_file()),
         key=lambda p: p.name.casefold(),
     )
 
 
 def _update_source(directory: Path, supplied: str | None = None) -> str:
-    origin_file = directory / ".nox-origin"
-    meta = _read_simple_config(directory / ".nxinfo")
+    origin_file = directory / LIBRARY_ORIGIN_FILENAME
+    meta = _read_simple_config(directory / LIBRARY_METADATA_FILENAME)
     source = supplied
     if not source and origin_file.is_file():
         source = origin_file.read_text(encoding="utf-8").strip()
@@ -621,7 +621,7 @@ def update_packages(name: str, source: str | None = None) -> int:
         if len(libraries) > 1:
             raise RuntimeError(f"Ambiguous library name: {name}")
     if not libraries:
-        console.print(Text("No libraries installed.", style="yellow"))
+        console.print(Text(NO_LIBRARIES_MESSAGE, style="yellow"))
         return 0
 
     failed = False
@@ -632,7 +632,7 @@ def update_packages(name: str, source: str | None = None) -> int:
             _install_recursive(repo, set(), [], {}, replace_existing=True, target_override=directory)
             _, new_version = _read_installed_meta(directory)
             console.print(Text(f"Updated {old_name}: {old_version or '?'} -> {new_version or '?'}", style="green"))
-        except Exception as exc:  # Continue updating the remaining libraries.
+        except Exception as exc:  # noqa: BLE001 - continue updating remaining libraries.
             failed = True
             console.print(Text(f"Could not update {directory.name}: {exc}", style="red"))
     return 1 if failed else 0
@@ -641,7 +641,7 @@ def update_packages(name: str, source: str | None = None) -> int:
 def _find_installed_package_dir(name: str) -> Path:
     libs_root = libraries_root()
     if not libs_root.exists():
-        raise RuntimeError("No libraries installed.")
+        raise RuntimeError(NO_LIBRARIES_MESSAGE)
 
     direct = libs_root / name
     if direct.exists() and direct.is_dir():
@@ -651,7 +651,7 @@ def _find_installed_package_dir(name: str) -> Path:
     for candidate in libs_root.iterdir():
         if not candidate.is_dir():
             continue
-        meta = _read_simple_config(candidate / ".nxinfo")
+        meta = _read_simple_config(candidate / LIBRARY_METADATA_FILENAME)
         display_name = meta.get("name", candidate.name).strip().lower()
         if candidate.name.lower() == normalized or display_name == normalized:
             return candidate
@@ -662,16 +662,16 @@ def _find_installed_package_dir(name: str) -> Path:
 def list_packages() -> int:
     libs_root = libraries_root()
     if not libs_root.exists():
-        console.print(Text("No libraries installed.", style="yellow"))
+        console.print(Text(NO_LIBRARIES_MESSAGE, style="yellow"))
         return 0
     items = [
         p.name for p in libs_root.iterdir() if p.is_dir() and not p.name.startswith(".")
     ]
     if not items:
-        console.print(Text("No libraries installed.", style="yellow"))
+        console.print(Text(NO_LIBRARIES_MESSAGE, style="yellow"))
         return 0
     for name in sorted(items):
-        nxinfo = libs_root / name / ".nxinfo"
+        nxinfo = libs_root / name / LIBRARY_METADATA_FILENAME
         meta = _read_simple_config(nxinfo)
         display_name = meta.get("name") or name
         version = meta.get("version")
@@ -681,20 +681,20 @@ def list_packages() -> int:
             value = meta.get(key)
             if value:
                 tail_parts.append(value)
-        line = display_name
+        line = Text(display_name, style=STYLE_ACCENT)
         if version:
-            line += f" {version}"
+            line.append(f" {version}", style="green")
         if tail_parts:
-            line += f" - {' | '.join(tail_parts)}"
+            line.append(f" - {' | '.join(tail_parts)}", style="dim")
         if deps:
-            line += f" [depends: {', '.join(deps)}]"
+            line.append(f" [depends: {', '.join(deps)}]", style="yellow")
         console.print(line)
     return 0
 
 
 def description(name: str) -> int:
     package_dir = _find_installed_package_dir(name)
-    meta = _read_simple_config(package_dir / ".nxinfo")
+    meta = _read_simple_config(package_dir / LIBRARY_METADATA_FILENAME)
     display_name = meta.get("name") or package_dir.name
     version = meta.get("version")
     desc = _resolved_description(package_dir, meta)
@@ -702,7 +702,7 @@ def description(name: str) -> int:
     header = display_name
     if version:
         header += f" {version}"
-    console.print(header)
+    console.print(Text(header, style=STYLE_ACCENT))
 
     if desc:
         console.print()
@@ -719,22 +719,21 @@ def description(name: str) -> int:
     if tail_parts:
         console.print()
         for item in tail_parts:
-            console.print(item)
+            console.print(Text(item, style="cyan"))
 
     deps = _resolved_dependencies(package_dir, meta)
     if deps:
         console.print()
-        console.print(f"depends: {', '.join(deps)}")
+        console.print(Text(f"depends: {', '.join(deps)}", style="yellow"))
 
     entry = meta.get("entry")
     if entry:
-        console.print(f"entry: {entry}")
+        console.print(Text(f"entry: {entry}", style="cyan"))
 
     return 0
 
 
 def remove(name: str) -> int:
-    import shutil
 
     libs_root = libraries_root()
     target_dir = libs_root / name

@@ -3,6 +3,8 @@ from __future__ import annotations
 from .errors import NoxSyntaxError
 from .tokens import Token, TokenType
 
+UNTERMINATED_STRING = "Unterminated string"
+
 KEYWORDS = {
     "true": TokenType.TRUE,
     "false": TokenType.FALSE,
@@ -73,7 +75,7 @@ class Lexer:
                 line_no += 1
                 continue
 
-            indent, indent_chars = self._count_indent(raw_line, line_no)
+            indent, indent_chars = self._count_indent(raw_line)
             if self.bracket_depth == 0:
                 if indent > indent_stack[-1]:
                     indent_stack.append(indent)
@@ -103,7 +105,7 @@ class Lexer:
         tokens.append(Token(TokenType.EOF, None, line_no + 1, 1))
         return tokens
 
-    def _count_indent(self, line: str, line_no: int) -> tuple[int, int]:
+    def _count_indent(self, line: str) -> tuple[int, int]:
         count = 0
         raw_chars = 0
         for ch in line:
@@ -131,118 +133,94 @@ class Lexer:
         current_index = line_index
         current_line_no = line_no
 
-        while True:
-            while i < length:
-                ch = line[i]
-                col = i + 1
+        while i < length:
+            ch = line[i]
+            col = i + 1
 
-                if ch in " \r\t":
-                    i += 1
-                    continue
+            if ch in " \r\t":
+                i += 1
+                continue
 
-                if ch == "#":
-                    i = length
-                    break
+            if ch == "#":
+                break
 
-                if ch in "fp" and i + 1 < length and line[i + 1] == '"':
-                    start = i
-                    prefix = ch
-                    i += 2
-                    chars = []
-                    while i < length and line[i] != '"':
-                        if prefix == "p" and line[i] == "\\" and i + 1 < length:
-                            chars.extend(("\\", line[i + 1]))
-                            i += 2
-                        else:
-                            chars.append(line[i])
-                            i += 1
-                    if i >= length:
-                        raise NoxSyntaxError(
-                            "Unterminated string", current_line_no, start + 1
-                        )
-                    i += 1
-                    token_type = (
-                        TokenType.FSTRING if prefix == "f" else TokenType.STRING
-                    )
-                    tokens.append(
-                        Token(token_type, "".join(chars), current_line_no, start + 1)
-                    )
-                    continue
-
-                if ch.isalpha() or ch == "_":
-                    start = i
-                    i += 1
-                    while i < length and (line[i].isalnum() or line[i] == "_"):
+            if ch in "fp" and i + 1 < length and line[i + 1] == '"':
+                start = i
+                prefix = ch
+                i += 2
+                chars = []
+                while i < length and line[i] != '"':
+                    if prefix == "p" and line[i] == "\\" and i + 1 < length:
+                        chars.extend(("\\", line[i + 1]))
+                        i += 2
+                    else:
+                        chars.append(line[i])
                         i += 1
-                    text = line[start:i]
-                    tok_type = KEYWORDS.get(text, TokenType.IDENT)
-                    value = text
-                    tokens.append(Token(tok_type, value, current_line_no, start + 1))
-                    continue
+                if i >= length:
+                    raise NoxSyntaxError(
+                        UNTERMINATED_STRING, current_line_no, start + 1
+                    )
+                i += 1
+                token_type = (
+                    TokenType.FSTRING if prefix == "f" else TokenType.STRING
+                )
+                tokens.append(
+                    Token(token_type, "".join(chars), current_line_no, start + 1)
+                )
+                continue
 
-                if ch.isdigit():
-                    start = i
+            if ch.isalpha() or ch == "_":
+                start = i
+                i += 1
+                while i < length and (line[i].isalnum() or line[i] == "_"):
+                    i += 1
+                text = line[start:i]
+                tok_type = KEYWORDS.get(text, TokenType.IDENT)
+                value = text
+                tokens.append(Token(tok_type, value, current_line_no, start + 1))
+                continue
+
+            if ch.isdigit():
+                start = i
+                i += 1
+                while i < length and line[i].isdigit():
+                    i += 1
+                if i < length and line[i] == ".":
                     i += 1
                     while i < length and line[i].isdigit():
                         i += 1
-                    if i < length and line[i] == ".":
-                        i += 1
-                        while i < length and line[i].isdigit():
-                            i += 1
-                    number_text = line[start:i]
-                    value = (
-                        float(number_text) if "." in number_text else int(number_text)
-                    )
-                    tokens.append(
-                        Token(TokenType.NUMBER, value, current_line_no, start + 1)
-                    )
-                    continue
+                number_text = line[start:i]
+                value = (
+                    float(number_text) if "." in number_text else int(number_text)
+                )
+                tokens.append(
+                    Token(TokenType.NUMBER, value, current_line_no, start + 1)
+                )
+                continue
 
-                if ch == '"':
-                    if i + 2 < length and line[i : i + 3] == '"""':
-                        start_col = i + 1
-                        i += 3
-                        chars: list[str] = []
-                        while True:
-                            if i + 2 < length and line[i : i + 3] == '"""':
-                                i += 3
-                                break
-                            if i >= length:
-                                chars.append("\n")
-                                current_index += 1
-                                current_line_no += 1
-                                if current_index >= len(lines):
-                                    raise NoxSyntaxError(
-                                        "Unterminated string",
-                                        current_line_no - 1,
-                                        start_col,
-                                    )
-                                line = lines[current_index]
-                                length = len(line)
-                                i = 0
-                                continue
-                            if line[i] == "\\" and i + 1 < length:
-                                i += 1
-                                esc = line[i]
-                                if esc == "n":
-                                    chars.append("\n")
-                                elif esc == "t":
-                                    chars.append("\t")
-                                else:
-                                    chars.append(esc)
-                                i += 1
-                                continue
-                            chars.append(line[i])
-                            i += 1
-                        tokens.append(
-                            Token(TokenType.STRING, "".join(chars), line_no, start_col)
-                        )
-                        continue
-
-                    start = i
-                    i += 1
-                    chars = []
-                    while i < length and line[i] != '"':
+            if ch == '"':
+                if i + 2 < length and line[i : i + 3] == '"""':
+                    start_col = i + 1
+                    i += 3
+                    chars: list[str] = []
+                    while True:
+                        if i + 2 < length and line[i : i + 3] == '"""':
+                            i += 3
+                            break
+                        if i >= length:
+                            chars.append("\n")
+                            current_index += 1
+                            current_line_no += 1
+                            if current_index >= len(lines):
+                                raise NoxSyntaxError(
+                                    UNTERMINATED_STRING,
+                                    current_line_no - 1,
+                                    start_col,
+                                )
+                            line = lines[current_index]
+                            length = len(line)
+                            i = 0
+                            continue
                         if line[i] == "\\" and i + 1 < length:
                             i += 1
                             esc = line[i]
@@ -256,244 +234,264 @@ class Lexer:
                             continue
                         chars.append(line[i])
                         i += 1
-                    if i >= length or line[i] != '"':
-                        raise NoxSyntaxError(
-                            "Unterminated string", current_line_no, start + 1
-                        )
-                    i += 1
                     tokens.append(
-                        Token(
-                            TokenType.STRING, "".join(chars), current_line_no, start + 1
-                        )
+                        Token(TokenType.STRING, "".join(chars), line_no, start_col)
                     )
                     continue
 
-                if ch == "+":
-                    if i + 1 < length and line[i + 1] == "+":
-                        i += 2
-                        tokens.append(
-                            Token(TokenType.INCREMENT, "++", current_line_no, col)
-                        )
-                    elif i + 1 < length and line[i + 1] == "=":
-                        i += 2
-                        tokens.append(
-                            Token(TokenType.PLUS_EQ, "+=", current_line_no, col)
-                        )
-                    else:
+                start = i
+                i += 1
+                chars = []
+                while i < length and line[i] != '"':
+                    if line[i] == "\\" and i + 1 < length:
                         i += 1
-                        tokens.append(Token(TokenType.PLUS, "+", current_line_no, col))
-                    continue
-                if ch == "-":
-                    if i + 1 < length and line[i + 1] == "=":
-                        i += 2
-                        tokens.append(
-                            Token(TokenType.MINUS_EQ, "-=", current_line_no, col)
-                        )
-                    else:
-                        i += 1
-                        tokens.append(Token(TokenType.MINUS, "-", current_line_no, col))
-                    continue
-                if ch == "*":
-                    if i + 1 < length and line[i + 1] == "*":
-                        if i + 2 < length and line[i + 2] == "=":
-                            i += 3
-                            tokens.append(
-                                Token(TokenType.POW_EQ, "**=", current_line_no, col)
-                            )
+                        esc = line[i]
+                        if esc == "n":
+                            chars.append("\n")
+                        elif esc == "t":
+                            chars.append("\t")
                         else:
-                            i += 2
-                            tokens.append(
-                                Token(TokenType.POW, "**", current_line_no, col)
-                            )
-                    elif i + 1 < length and line[i + 1] == "=":
-                        i += 2
-                        tokens.append(
-                            Token(TokenType.STAR_EQ, "*=", current_line_no, col)
-                        )
-                    else:
+                            chars.append(esc)
                         i += 1
-                        tokens.append(Token(TokenType.STAR, "*", current_line_no, col))
-                    continue
-                if ch == "/":
-                    if i + 1 < length and line[i + 1] == "/":
-                        if i + 2 < length and line[i + 2] == "=":
-                            i += 3
-                            tokens.append(
-                                Token(
-                                    TokenType.FLOOR_DIV_EQ, "//=", current_line_no, col
-                                )
-                            )
-                        else:
-                            i += 2
-                            tokens.append(
-                                Token(TokenType.FLOOR_DIV, "//", current_line_no, col)
-                            )
-                    elif i + 1 < length and line[i + 1] == "=":
-                        i += 2
-                        tokens.append(
-                            Token(TokenType.SLASH_EQ, "/=", current_line_no, col)
-                        )
-                    else:
-                        i += 1
-                        tokens.append(Token(TokenType.SLASH, "/", current_line_no, col))
-                    continue
-
-                if ch == "=":
-                    if i + 1 < length and line[i + 1] == ">":
-                        i += 2
-                        tokens.append(
-                            Token(TokenType.ARROW, "=>", current_line_no, col)
-                        )
-                    elif i + 1 < length and line[i + 1] == "=":
-                        i += 2
-                        tokens.append(Token(TokenType.EQEQ, "==", current_line_no, col))
-                    else:
-                        i += 1
-                        tokens.append(Token(TokenType.EQ, "=", current_line_no, col))
-                    continue
-                if ch == "?" and i + 1 < length and line[i + 1] == "?":
-                    i += 2
-                    tokens.append(
-                        Token(TokenType.NULL_COALESCE, "??", current_line_no, col)
-                    )
-                    continue
-                if ch == "!" and i + 1 < length and line[i + 1] == "=":
-                    i += 2
-                    tokens.append(Token(TokenType.NEQ, "!=", current_line_no, col))
-                    continue
-                if ch == "<":
-                    if i + 1 < length and line[i + 1] == "<":
-                        if i + 2 < length and line[i + 2] == "=":
-                            i += 3
-                            tokens.append(
-                                Token(TokenType.LSHIFT_EQ, "<<=", current_line_no, col)
-                            )
-                        else:
-                            i += 2
-                            tokens.append(
-                                Token(TokenType.LSHIFT, "<<", current_line_no, col)
-                            )
-                    elif i + 1 < length and line[i + 1] == "=":
-                        i += 2
-                        tokens.append(Token(TokenType.LTE, "<=", current_line_no, col))
-                    else:
-                        i += 1
-                        tokens.append(Token(TokenType.LT, "<", current_line_no, col))
-                    continue
-                if ch == ">":
-                    if i + 1 < length and line[i + 1] == ">":
-                        if i + 2 < length and line[i + 2] == "=":
-                            i += 3
-                            tokens.append(
-                                Token(TokenType.RSHIFT_EQ, ">>=", current_line_no, col)
-                            )
-                        else:
-                            i += 2
-                            tokens.append(
-                                Token(TokenType.RSHIFT, ">>", current_line_no, col)
-                            )
                         continue
-                    if i + 1 < length and line[i + 1] == "=":
-                        i += 2
-                        tokens.append(Token(TokenType.GTE, ">=", current_line_no, col))
-                    else:
-                        i += 1
-                        tokens.append(Token(TokenType.GT, ">", current_line_no, col))
-                    continue
-                if ch == "%":
-                    if i + 1 < length and line[i + 1] == "=":
-                        i += 2
-                        tokens.append(
-                            Token(TokenType.MODULO_EQ, "%=", current_line_no, col)
-                        )
-                    else:
-                        i += 1
-                        tokens.append(
-                            Token(TokenType.MODULO, "%", current_line_no, col)
-                        )
-                    continue
-                if ch in "&|^":
-                    token_type = {
-                        "&": TokenType.AMP,
-                        "|": TokenType.PIPE,
-                        "^": TokenType.CARET,
-                    }[ch]
-                    eq_types = {
-                        "&": TokenType.AMP_EQ,
-                        "|": TokenType.PIPE_EQ,
-                        "^": TokenType.CARET_EQ,
-                    }
-                    if i + 1 < length and line[i + 1] == "=":
-                        i += 2
-                        tokens.append(
-                            Token(eq_types[ch], ch + "=", current_line_no, col)
-                        )
-                    else:
-                        i += 1
-                        tokens.append(Token(token_type, ch, current_line_no, col))
-                    continue
-
-                if ch == "(":
+                    chars.append(line[i])
                     i += 1
-                    self.bracket_depth += 1
-                    tokens.append(Token(TokenType.LPAREN, "(", current_line_no, col))
-                    continue
-                if ch == ")":
-                    i += 1
-                    self.bracket_depth = max(0, self.bracket_depth - 1)
-                    tokens.append(Token(TokenType.RPAREN, ")", current_line_no, col))
-                    continue
-                if ch == "{":
-                    i += 1
-                    self.bracket_depth += 1
-                    tokens.append(Token(TokenType.LBRACE, "{", current_line_no, col))
-                    continue
-                if ch == "}":
-                    i += 1
-                    self.bracket_depth = max(0, self.bracket_depth - 1)
-                    tokens.append(Token(TokenType.RBRACE, "}", current_line_no, col))
-                    continue
-                if ch == "[":
-                    i += 1
-                    self.bracket_depth += 1
-                    tokens.append(Token(TokenType.LBRACKET, "[", current_line_no, col))
-                    continue
-                if ch == "]":
-                    i += 1
-                    self.bracket_depth = max(0, self.bracket_depth - 1)
-                    tokens.append(Token(TokenType.RBRACKET, "]", current_line_no, col))
-                    continue
-                if ch == ":":
-                    if i + 1 < length and line[i + 1] == "=":
-                        i += 2
-                        tokens.append(
-                            Token(TokenType.WALRUS, ":=", current_line_no, col)
-                        )
-                    else:
-                        i += 1
-                        tokens.append(Token(TokenType.COLON, ":", current_line_no, col))
-                    continue
-                if ch == ",":
-                    i += 1
-                    tokens.append(Token(TokenType.COMMA, ",", current_line_no, col))
-                    continue
-                if ch == ".":
-                    i += 1
-                    tokens.append(Token(TokenType.DOT, ".", current_line_no, col))
-                    continue
-                if ch == ";":
-                    i += 1
-                    tokens.append(Token(TokenType.SEMICOLON, ";", current_line_no, col))
-                    continue
-                if ch == "@":
-                    i += 1
-                    tokens.append(Token(TokenType.AT, "@", current_line_no, col))
-                    continue
-
-                raise NoxSyntaxError(
-                    f"Unexpected character '{ch}'", current_line_no, col
+                if i >= length or line[i] != '"':
+                    raise NoxSyntaxError(
+                        UNTERMINATED_STRING, current_line_no, start + 1
+                    )
+                i += 1
+                tokens.append(
+                    Token(
+                        TokenType.STRING, "".join(chars), current_line_no, start + 1
+                    )
                 )
+                continue
 
-            break
+            if ch == "+":
+                if i + 1 < length and line[i + 1] == "+":
+                    i += 2
+                    tokens.append(
+                        Token(TokenType.INCREMENT, "++", current_line_no, col)
+                    )
+                elif i + 1 < length and line[i + 1] == "=":
+                    i += 2
+                    tokens.append(
+                        Token(TokenType.PLUS_EQ, "+=", current_line_no, col)
+                    )
+                else:
+                    i += 1
+                    tokens.append(Token(TokenType.PLUS, "+", current_line_no, col))
+                continue
+            if ch == "-":
+                if i + 1 < length and line[i + 1] == "=":
+                    i += 2
+                    tokens.append(
+                        Token(TokenType.MINUS_EQ, "-=", current_line_no, col)
+                    )
+                else:
+                    i += 1
+                    tokens.append(Token(TokenType.MINUS, "-", current_line_no, col))
+                continue
+            if ch == "*":
+                if i + 1 < length and line[i + 1] == "*":
+                    if i + 2 < length and line[i + 2] == "=":
+                        i += 3
+                        tokens.append(
+                            Token(TokenType.POW_EQ, "**=", current_line_no, col)
+                        )
+                    else:
+                        i += 2
+                        tokens.append(
+                            Token(TokenType.POW, "**", current_line_no, col)
+                        )
+                elif i + 1 < length and line[i + 1] == "=":
+                    i += 2
+                    tokens.append(
+                        Token(TokenType.STAR_EQ, "*=", current_line_no, col)
+                    )
+                else:
+                    i += 1
+                    tokens.append(Token(TokenType.STAR, "*", current_line_no, col))
+                continue
+            if ch == "/":
+                if i + 1 < length and line[i + 1] == "/":
+                    if i + 2 < length and line[i + 2] == "=":
+                        i += 3
+                        tokens.append(
+                            Token(
+                                TokenType.FLOOR_DIV_EQ, "//=", current_line_no, col
+                            )
+                        )
+                    else:
+                        i += 2
+                        tokens.append(
+                            Token(TokenType.FLOOR_DIV, "//", current_line_no, col)
+                        )
+                elif i + 1 < length and line[i + 1] == "=":
+                    i += 2
+                    tokens.append(
+                        Token(TokenType.SLASH_EQ, "/=", current_line_no, col)
+                    )
+                else:
+                    i += 1
+                    tokens.append(Token(TokenType.SLASH, "/", current_line_no, col))
+                continue
+
+            if ch == "=":
+                if i + 1 < length and line[i + 1] == ">":
+                    i += 2
+                    tokens.append(
+                        Token(TokenType.ARROW, "=>", current_line_no, col)
+                    )
+                elif i + 1 < length and line[i + 1] == "=":
+                    i += 2
+                    tokens.append(Token(TokenType.EQEQ, "==", current_line_no, col))
+                else:
+                    i += 1
+                    tokens.append(Token(TokenType.EQ, "=", current_line_no, col))
+                continue
+            if ch == "?" and i + 1 < length and line[i + 1] == "?":
+                i += 2
+                tokens.append(
+                    Token(TokenType.NULL_COALESCE, "??", current_line_no, col)
+                )
+                continue
+            if ch == "!" and i + 1 < length and line[i + 1] == "=":
+                i += 2
+                tokens.append(Token(TokenType.NEQ, "!=", current_line_no, col))
+                continue
+            if ch == "<":
+                if i + 1 < length and line[i + 1] == "<":
+                    if i + 2 < length and line[i + 2] == "=":
+                        i += 3
+                        tokens.append(
+                            Token(TokenType.LSHIFT_EQ, "<<=", current_line_no, col)
+                        )
+                    else:
+                        i += 2
+                        tokens.append(
+                            Token(TokenType.LSHIFT, "<<", current_line_no, col)
+                        )
+                elif i + 1 < length and line[i + 1] == "=":
+                    i += 2
+                    tokens.append(Token(TokenType.LTE, "<=", current_line_no, col))
+                else:
+                    i += 1
+                    tokens.append(Token(TokenType.LT, "<", current_line_no, col))
+                continue
+            if ch == ">":
+                if i + 1 < length and line[i + 1] == ">":
+                    if i + 2 < length and line[i + 2] == "=":
+                        i += 3
+                        tokens.append(
+                            Token(TokenType.RSHIFT_EQ, ">>=", current_line_no, col)
+                        )
+                    else:
+                        i += 2
+                        tokens.append(
+                            Token(TokenType.RSHIFT, ">>", current_line_no, col)
+                        )
+                    continue
+                if i + 1 < length and line[i + 1] == "=":
+                    i += 2
+                    tokens.append(Token(TokenType.GTE, ">=", current_line_no, col))
+                else:
+                    i += 1
+                    tokens.append(Token(TokenType.GT, ">", current_line_no, col))
+                continue
+            if ch == "%":
+                if i + 1 < length and line[i + 1] == "=":
+                    i += 2
+                    tokens.append(
+                        Token(TokenType.MODULO_EQ, "%=", current_line_no, col)
+                    )
+                else:
+                    i += 1
+                    tokens.append(
+                        Token(TokenType.MODULO, "%", current_line_no, col)
+                    )
+                continue
+            if ch in "&|^":
+                token_type = {
+                    "&": TokenType.AMP,
+                    "|": TokenType.PIPE,
+                    "^": TokenType.CARET,
+                }[ch]
+                eq_types = {
+                    "&": TokenType.AMP_EQ,
+                    "|": TokenType.PIPE_EQ,
+                    "^": TokenType.CARET_EQ,
+                }
+                if i + 1 < length and line[i + 1] == "=":
+                    i += 2
+                    tokens.append(
+                        Token(eq_types[ch], ch + "=", current_line_no, col)
+                    )
+                else:
+                    i += 1
+                    tokens.append(Token(token_type, ch, current_line_no, col))
+                continue
+
+            if ch == "(":
+                i += 1
+                self.bracket_depth += 1
+                tokens.append(Token(TokenType.LPAREN, "(", current_line_no, col))
+                continue
+            if ch == ")":
+                i += 1
+                self.bracket_depth = max(0, self.bracket_depth - 1)
+                tokens.append(Token(TokenType.RPAREN, ")", current_line_no, col))
+                continue
+            if ch == "{":
+                i += 1
+                self.bracket_depth += 1
+                tokens.append(Token(TokenType.LBRACE, "{", current_line_no, col))
+                continue
+            if ch == "}":
+                i += 1
+                self.bracket_depth = max(0, self.bracket_depth - 1)
+                tokens.append(Token(TokenType.RBRACE, "}", current_line_no, col))
+                continue
+            if ch == "[":
+                i += 1
+                self.bracket_depth += 1
+                tokens.append(Token(TokenType.LBRACKET, "[", current_line_no, col))
+                continue
+            if ch == "]":
+                i += 1
+                self.bracket_depth = max(0, self.bracket_depth - 1)
+                tokens.append(Token(TokenType.RBRACKET, "]", current_line_no, col))
+                continue
+            if ch == ":":
+                if i + 1 < length and line[i + 1] == "=":
+                    i += 2
+                    tokens.append(
+                        Token(TokenType.WALRUS, ":=", current_line_no, col)
+                    )
+                else:
+                    i += 1
+                    tokens.append(Token(TokenType.COLON, ":", current_line_no, col))
+                continue
+            if ch == ",":
+                i += 1
+                tokens.append(Token(TokenType.COMMA, ",", current_line_no, col))
+                continue
+            if ch == ".":
+                i += 1
+                tokens.append(Token(TokenType.DOT, ".", current_line_no, col))
+                continue
+            if ch == ";":
+                i += 1
+                tokens.append(Token(TokenType.SEMICOLON, ";", current_line_no, col))
+                continue
+            if ch == "@":
+                i += 1
+                tokens.append(Token(TokenType.AT, "@", current_line_no, col))
+                continue
+
+            raise NoxSyntaxError(
+                f"Unexpected character '{ch}'", current_line_no, col
+            )
 
         return tokens, current_index, current_line_no, len(line)

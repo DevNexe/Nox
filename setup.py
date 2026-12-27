@@ -34,6 +34,9 @@ RED = "\033[31m"
 DIM = "\033[2m"
 
 
+VENV_DIR = ".venv"
+
+
 def c(color: str, text: str) -> str:
     return f"{color}{text}{RESET}"
 
@@ -78,18 +81,18 @@ def run(cmd: list[str], silent: bool = False) -> int:
 
 def get_venv_python() -> str:
     if sys.platform == "win32":
-        return str(Path(".venv") / "Scripts" / "python.exe")
-    return str(Path(".venv") / "bin" / "python")
+        return str(Path(VENV_DIR) / "Scripts" / "python.exe")
+    return str(Path(VENV_DIR) / "bin" / "python")
 
 
 def get_venv_pip() -> str:
     if sys.platform == "win32":
-        return str(Path(".venv") / "Scripts" / "pip.exe")
-    return str(Path(".venv") / "bin" / "pip")
+        return str(Path(VENV_DIR) / "Scripts" / "pip.exe")
+    return str(Path(VENV_DIR) / "bin" / "pip")
 
 
 def check_venv() -> bool:
-    venv_dir = Path(".venv")
+    venv_dir = Path(VENV_DIR)
     if not venv_dir.exists():
         error(".venv not found — run install first (option 1)")
         return False
@@ -104,8 +107,8 @@ def cmd_install():
     print(c(BOLD, "  Install Nox Environment"))
     print()
     print(f"     python:       {c(CYAN, sys.version.split()[0])}")
-    print(f"     environment:  {c(CYAN, '.venv')}")
-    print(f"     packages:     {c(CYAN, 'rich, pcpp, pycparser, cffi')}")
+    print(f"     environment:  {c(CYAN, VENV_DIR)}")
+    print(f"     packages:     {c(CYAN, 'rich, pcpp, pycparser, cffi, certifi')}")
     print()
 
     try:
@@ -121,13 +124,13 @@ def cmd_install():
 
     print()
     total = 3
-    venv_dir = Path(".venv")
+    venv_dir = Path(VENV_DIR)
 
     step(1, total, "Setting up virtual environment")
     if venv_dir.exists():
         warn(".venv already exists, skipping")
     else:
-        if run([sys.executable, "-m", "venv", ".venv"], silent=True) != 0:
+        if run([sys.executable, "-m", "venv", VENV_DIR], silent=True) != 0:
             error("Failed to create virtual environment")
             return
         success("Virtual environment created")
@@ -199,6 +202,8 @@ def cmd_build():
         "--onefile",
         "--include-package=nox",
         "--include-package=rich",
+        "--include-package=certifi",
+        "--include-package-data=certifi",
         "--nofollow-import-to=numba",
         "--include-data-files=nox/info.cfg=nox/info.cfg",
         "--include-data-files=nox/icons/nox.png=nox/icons/nox.png",
@@ -210,10 +215,16 @@ def cmd_build():
     if sys.platform == "win32":
         build_command.append("--windows-icon-from-ico=nox/icon.ico")
 
-    if run(build_command) != 0:
-        print()
-        error("Build failed")
+    if run([get_venv_python(), "-m", "nox.embed_ca_bundle"], silent=True) != 0:
+        error("Failed to embed the CA bundle")
         return
+    try:
+        if run(build_command) != 0:
+            print()
+            error("Build failed")
+            return
+    finally:
+        Path("nox/_embedded_ca.py").unlink(missing_ok=True)
 
     print()
     exe = "nox.exe" if sys.platform == "win32" else "nox"
@@ -249,7 +260,7 @@ def cmd_update():
 def menu():
     banner()
 
-    venv_ok = Path(".venv").exists()
+    venv_ok = Path(VENV_DIR).exists()
     status = c(GREEN, "installed") if venv_ok else c(YELLOW, "not installed")
 
     print(f"  Environment status: {status}")

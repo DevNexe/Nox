@@ -9,6 +9,10 @@ from rich.text import Text
 
 from . import __version__
 from . import package as package_manager
+from .constants import (
+    INFO_FILENAME, LIBRARY_METADATA_FILENAME, MODULE_SCOPE, SOURCE_GLOB,
+    STYLE_ACCENT, STYLE_ERROR, STYLE_SUCCESS,
+)
 from .debug import configure_debug
 from .errors import NoxRuntimeError, NoxSyntaxError
 from .formatter import format_targets
@@ -16,30 +20,39 @@ from .interpreter import Interpreter
 from .lexer import Lexer
 from .parser import Parser
 from .static_analysis import undefined_names
+from .tls import update_ca_bundle
 
+LIBRARY_NAME_HELP = "Library name"
 _ERR_MARKER = ">"
 _logger = logging.getLogger("nox.cli")
+
+
+def _message(message: str, style: str = "cyan") -> None:
+    console.print(Text(message, style=style))
+
+
+def _field(label: str, value: str) -> None:
+    text = Text(f"{label}: ", style="bold")
+    text.append(value, style="cyan")
+    console.print(text)
 
 
 def _show_version() -> None:
     import platform
 
-    from .file_associations import _standalone_executable
-
-    standalone = _standalone_executable()
-    print(f"Nox version: v{_read_version_from_info_cfg()}")
-    print(f"Build: {'standalone' if standalone else 'Python source'}")
-    print(f"Platform: {platform.system()} {platform.machine()}")
-    print(f"Executable: {standalone or sys.executable}")
-    if not standalone:
-        print(f"Python: {platform.python_version()}")
+    version = Text("Nox version: ")
+    version.append(f"v{_read_version_from_info_cfg()}", style=STYLE_ACCENT)
+    console.print(version)
+    platform_text = Text("Platform: ")
+    platform_text.append(f"{platform.system()} {platform.machine()}", style="cyan")
+    console.print(platform_text)
 
 
 def _confirm_operation(message: str, yes: bool) -> bool:
     if yes:
         return True
     if not sys.stdin.isatty():
-        print("Use --yes to confirm this operation in non-interactive mode.")
+        _message("Use --yes to confirm this operation in non-interactive mode.", "yellow")
         return False
     try:
         return input(message + " [y/N] ").strip().lower() in {"y", "yes"}
@@ -53,7 +66,7 @@ def _manage_command(args) -> int:
             from .project_init import initialize_project
 
             for path in initialize_project(Path(args.directory), args.name):
-                print(f"Created {path}")
+                _message(f"Created {path}", "green")
             return 0
         if args.command == "upgrade":
             from .file_associations import _standalone_executable
@@ -63,16 +76,16 @@ def _manage_command(args) -> int:
                 raise ValueError("Self-update requires a standalone Nox executable; use --check to check releases")
             release = find_release(args.prerelease)
             if release is None:
-                print("Nox is up to date.")
+                _message("Nox is up to date.", "green")
                 return 0
-            print(f"Available release: {release['tag_name']}")
+            _field("Available release", release["tag_name"])
             if args.check:
                 return 0
             if not _confirm_operation("Install this release?", args.yes):
-                print("Update cancelled.")
+                _message("Update cancelled.", "yellow")
                 return 1
             apply_release(release)
-            print("Update staged. Restart Nox to use the new version.")
+            _message("Update staged. Restart Nox to use the new version.", "green")
             return 0
         if args.command == "uninstall":
             from .file_associations import _standalone_executable
@@ -81,12 +94,12 @@ def _manage_command(args) -> int:
             if _standalone_executable() is None:
                 raise ValueError("Uninstall requires a standalone Nox executable")
             if not _confirm_operation("Remove this Nox executable and its registration?", args.yes):
-                print("Uninstall cancelled.")
+                _message("Uninstall cancelled.", "yellow")
                 return 1
             uninstall()
-            print("Nox uninstall requested. Existing projects and libraries were preserved.")
+            _message("Nox uninstall requested. Existing projects and libraries were preserved.", "green")
             return 0
-    except Exception as exc:  # Report command failures at the CLI boundary.
+    except Exception as exc:  # noqa: BLE001 - report command failures at the CLI boundary.
         _print_error("Error", str(exc))
         return 1
     return 1
@@ -138,10 +151,10 @@ def _create_console() -> Console:
     force_ascii = os.getenv("Nox_ASCII", "").lower() in {"1", "true", "yes"}
     if force_ascii:
         return Console(
-            legacy_windows=True, force_terminal=True, color_system="standard"
+            legacy_windows=False, force_terminal=True, color_system="standard"
         )
 
-    return Console(force_terminal=True, color_system="truecolor")
+    return Console(legacy_windows=False, force_terminal=True, color_system="truecolor")
 
 
 console = _create_console()
@@ -156,9 +169,9 @@ def _exe_dir() -> Path:
 
 def _read_version_from_info_cfg() -> str:
     candidates = [
-        Path(__file__).resolve().parent / "info.cfg",
-        _exe_dir() / "nox" / "info.cfg",
-        _exe_dir() / "info.cfg",
+        Path(__file__).resolve().parent / INFO_FILENAME,
+        _exe_dir() / "nox" / INFO_FILENAME,
+        _exe_dir() / INFO_FILENAME,
     ]
 
     for path in candidates:
@@ -204,14 +217,16 @@ def _library_root() -> Path:
 def _read_library_meta(path: Path) -> dict[str, str]:
     meta: dict[str, str] = {}
     try:
-        for raw in (path / ".nxinfo").read_text(encoding="utf-8").splitlines():
+        for raw in (path / LIBRARY_METADATA_FILENAME).read_text(encoding="utf-8").splitlines():
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, value = line.split("=", 1)
             meta[key.strip().lower()] = value.strip().strip("'\"")
-    except OSError:
+    except FileNotFoundError:
         pass
+    except OSError as exc:
+        _logger.debug("Cannot read library metadata from %s: %s", path, exc)
     return meta
 
 
@@ -337,11 +352,11 @@ def _is_repl_continuation(stripped: str, kind: str | None) -> bool:
 
 
 def _print_repl_help() -> None:
-    console.print("REPL commands:")
-    console.print("  help  Show this help")
-    console.print("  quit  Exit the REPL")
-    console.print("  exit  Exit the REPL")
-    console.print("Tips:")
+    _message("REPL commands:", STYLE_ACCENT)
+    console.print(Text("  help  Show this help", style="cyan"))
+    console.print(Text("  quit  Exit the REPL", style="cyan"))
+    console.print(Text("  exit  Exit the REPL", style="cyan"))
+    _message("Tips:", STYLE_ACCENT)
     console.print("  Expressions print their result automatically.")
     console.print(
         "  After block bodies, press Enter to continue with else/else if/"
@@ -353,8 +368,8 @@ def _print_repl_help() -> None:
 
 
 def _run_repl() -> int:
-    console.print(f"Nox {__version__}")
-    console.print("Use help for commands, quit or exit to leave.")
+    _message(f"Nox {__version__}", STYLE_ACCENT)
+    _message("Use help for commands, quit or exit to leave.", "dim")
 
     interpreter = Interpreter(base_dir=Path.cwd(), current_file=Path("<repl>"))
     primary_prompt = ">>> "
@@ -471,7 +486,7 @@ def _collect_nox_targets(targets: list[str]) -> list[str]:
             path = Path.cwd() / target
         if path.exists():
             if path.is_dir():
-                resolved.extend(str(p) for p in sorted(path.glob("*.nox")))
+                resolved.extend(str(p) for p in sorted(path.glob(SOURCE_GLOB)))
             else:
                 resolved.append(str(path))
         else:
@@ -524,12 +539,12 @@ def _render_traceback_panel(
     line_text = str(line) if line is not None else "?"
 
     header = Text()
-    header.append("Error", style="bold red")
+    header.append("Error", style=STYLE_ERROR)
     header.append(" in ")
     header.append(path, style="yellow")
     header.append(" at line ")
     header.append(line_text, style="magenta")
-    if scope and scope != "<module>":
+    if scope and scope != MODULE_SCOPE:
         header.append(" in ")
         header.append(scope, style="green")
 
@@ -544,7 +559,7 @@ def _render_traceback_panel(
             marker = _ERR_MARKER if is_err else " "
             row = Text()
             if is_err:
-                row.append(f"    {marker} {ln}", style="bold red")
+                row.append(f"    {marker} {ln}", style=STYLE_ERROR)
                 row.append(f" {content}", style="bold")
             else:
                 row.append(f"    {marker} {ln}", style="dim")
@@ -564,9 +579,24 @@ def main(argv: list[str] | None = None) -> int:
 
     original_cwd = Path.cwd()
 
-    parser = argparse.ArgumentParser(prog="nox", description="Run Nox .nox scripts")
+    class NoxArgumentParser(argparse.ArgumentParser):
+        def print_help(self, file=None):
+            if file is not None and file is not sys.stdout:
+                return super().print_help(file)
+            import re
+
+            help_text = Text(self.format_help())
+            for match in re.finditer(r"(?m)^usage:|^[A-Za-z][ A-Za-z]*:$|--?[A-Za-z][\w-]*", help_text.plain):
+                help_text.stylize(STYLE_ACCENT if match[0].endswith(":") else "cyan", match.start(), match.end())
+            console.print(help_text, end="", soft_wrap=True)
+
+    parser = NoxArgumentParser(prog="nox", description="Run Nox .nox scripts")
     parser.add_argument(
         "-V", "--version", action="store_true", help="Show Nox version and exit"
+    )
+    parser.add_argument(
+        "--debug", nargs="?", const="core", choices=("core",),
+        help="Enable detailed runtime logs",
     )
     subparsers = parser.add_subparsers(dest="command")
     try:
@@ -586,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
         nargs="?",
         const="core",
         choices=("core",),
+        default=argparse.SUPPRESS,
         help="Enable detailed runtime logs (core)",
     )
     subparsers.add_parser("repl", help="Start the Nox REPL")
@@ -646,16 +677,22 @@ def main(argv: list[str] | None = None) -> int:
     pkg_sub.add_parser("list", help="List installed libraries")
 
     pkg_desc = pkg_sub.add_parser("description", help="Show library description")
-    pkg_desc.add_argument("name", help="Library name")
+    pkg_desc.add_argument("name", help=LIBRARY_NAME_HELP)
 
     pkg_desc_alias = pkg_sub.add_parser("desc", help="Alias for description")
-    pkg_desc_alias.add_argument("name", help="Library name")
+    pkg_desc_alias.add_argument("name", help=LIBRARY_NAME_HELP)
 
     pkg_remove = pkg_sub.add_parser("remove", help="Remove an installed library")
-    pkg_remove.add_argument("name", help="Library name")
+    pkg_remove.add_argument("name", help=LIBRARY_NAME_HELP)
     pkg_update = pkg_sub.add_parser("update", help="Update installed libraries")
     pkg_update.add_argument("name", help="Library name or all")
     pkg_update.add_argument("--source", help="GitHub owner/repo for a library without a known origin")
+
+    pkg_certs = pkg_sub.add_parser(
+        "certs", aliases=["certificates"], help="Manage trusted CA certificates"
+    )
+    certs_sub = pkg_certs.add_subparsers(dest="certs_command")
+    certs_sub.add_parser("update", help="Download and persist the latest CA bundle")
 
     lint_parser = subparsers.add_parser(
         "lint", help="Check .nox files for errors and warnings"
@@ -726,12 +763,13 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if args.command == "info":
                 for label, value in runtime_info().items():
-                    print(f"{label}: {value}")
+                    _field(label, value)
             else:
                 caches = clean_cache(Path(args.directory), args.dry_run)
                 for cache in caches:
-                    print(f"{'Would remove' if args.dry_run else 'Removed'} {cache}")
-                print(f"{len(caches)} cache directories {'found' if args.dry_run else 'removed'}.")
+                    _message(f"{'Would remove' if args.dry_run else 'Removed'} {cache}",
+                             "yellow" if args.dry_run else "green")
+                _message(f"{len(caches)} cache directories {'found' if args.dry_run else 'removed'}.")
             return 0
         except OSError as exc:
             _print_error("Error", str(exc))
@@ -776,7 +814,7 @@ def main(argv: list[str] | None = None) -> int:
                 source_path,
             )
             elapsed_ms = (time.perf_counter() - started) * 1000
-            console.print(Text(f"Elapsed: {elapsed_ms:.3f} ms", style="bold cyan"))
+            console.print(Text(f"Elapsed: {elapsed_ms:.3f} ms", style=STYLE_ACCENT))
             stats = pstats.Stats(profiler).sort_stats("cumulative")
             stats.print_stats(15)
             return 0
@@ -799,7 +837,7 @@ def main(argv: list[str] | None = None) -> int:
                 source_path.read_text(encoding="utf-8"), str(source_path), output_path
             )
             console.print(
-                Text(f"Compiled {source_path} -> {compiled}", style="bold green")
+                Text(f"Compiled {source_path} -> {compiled}", style=STYLE_SUCCESS)
             )
             return 0
         except FileNotFoundError as exc:
@@ -814,7 +852,7 @@ def main(argv: list[str] | None = None) -> int:
             targets = args.targets
             if not targets:
                 cwd = Path.cwd()
-                targets = [str(p) for p in cwd.glob("*.nox")]
+                targets = [str(p) for p in cwd.glob(SOURCE_GLOB)]
                 if not targets:
                     console.print(
                         Text(
@@ -836,7 +874,7 @@ def main(argv: list[str] | None = None) -> int:
                 console.print(
                     Text(
                         f"Formatted {len(summary.formatted)} file(s):",
-                        style="bold green",
+                        style=STYLE_SUCCESS,
                     )
                 )
                 for path in summary.formatted:
@@ -884,6 +922,12 @@ def main(argv: list[str] | None = None) -> int:
                 return package_manager.remove(args.name)
             if args.pkg_command == "update":
                 return package_manager.update_packages(args.name, args.source)
+            if args.pkg_command in {"certs", "certificates"}:
+                if args.certs_command != "update":
+                    raise RuntimeError("Unknown certificates command")
+                bundle = update_ca_bundle()
+                _message(f"Trusted CA bundle updated: {bundle}", "green")
+                return 0
             raise RuntimeError("Unknown package command")
         except Exception as exc:  # noqa: BLE001 - CLI reports unexpected failures at the command boundary
             _print_error("RuntimeError", str(exc))
@@ -892,7 +936,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "lint":
         try:
             if not args.targets:
-                targets = [str(p) for p in Path.cwd().glob("*.nox")]
+                targets = [str(p) for p in Path.cwd().glob(SOURCE_GLOB)]
             else:
                 targets = _collect_nox_targets(args.targets)
             if not targets:
@@ -901,7 +945,7 @@ def main(argv: list[str] | None = None) -> int:
 
             errors_found = False
             warnings_found = False
-            console.print(Text(f"Linting {len(targets)} file(s)...", style="bold cyan"))
+            console.print(Text(f"Linting {len(targets)} file(s)...", style=STYLE_ACCENT))
 
             for target_path in targets:
                 path = Path(target_path)
@@ -943,7 +987,7 @@ def main(argv: list[str] | None = None) -> int:
                     errors_found = True
 
             if errors_found:
-                console.print(Text("Linting completed with errors.", style="bold red"))
+                console.print(Text("Linting completed with errors.", style=STYLE_ERROR))
                 return 1
             elif warnings_found:
                 console.print(
@@ -951,7 +995,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 0
             else:
-                console.print(Text("All files passed linting.", style="bold green"))
+                console.print(Text("All files passed linting.", style=STYLE_SUCCESS))
                 return 0
         except Exception as exc:  # noqa: BLE001 - CLI reports unexpected failures at the command boundary
             _print_error("RuntimeError", str(exc))
@@ -983,7 +1027,7 @@ def main(argv: list[str] | None = None) -> int:
                     return 0
 
             console.print(
-                Text(f"Running {len(targets)} test file(s)...", style="bold cyan")
+                Text(f"Running {len(targets)} test file(s)...", style=STYLE_ACCENT)
             )
 
             passed = 0
@@ -1030,11 +1074,11 @@ def main(argv: list[str] | None = None) -> int:
 
             console.print("")
             if failed == 0:
-                console.print(Text(f"All {passed} test(s) passed.", style="bold green"))
+                console.print(Text(f"All {passed} test(s) passed.", style=STYLE_SUCCESS))
                 return 0
             else:
                 console.print(
-                    Text(f"{passed} passed, {failed} failed.", style="bold red")
+                    Text(f"{passed} passed, {failed} failed.", style=STYLE_ERROR)
                 )
                 return 1
         except Exception as exc:  # noqa: BLE001 - CLI reports unexpected failures at the command boundary
@@ -1164,7 +1208,7 @@ def main(argv: list[str] | None = None) -> int:
         error_file = (
             str(resolved_path)
             if resolved_path is not None
-            else str(file_arg or "<module>")
+            else str(file_arg or MODULE_SCOPE)
         )
         _render_traceback_panel(error_file, None, None, [], None)
         console.print()
@@ -1174,7 +1218,7 @@ def main(argv: list[str] | None = None) -> int:
         error_file = (
             str(resolved_path)
             if resolved_path is not None
-            else str(file_arg or "<module>")
+            else str(file_arg or MODULE_SCOPE)
         )
         error_line = getattr(exc, "line", None)
         snippet, _ = _format_code_snippet(error_file, error_line, context=3)

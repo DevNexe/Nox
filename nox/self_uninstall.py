@@ -11,11 +11,24 @@ import sys
 from pathlib import Path
 
 from .file_associations import (
-    APP_ID, FILE_TYPES, LINUX_MARKER_NAME, WINDOWS_MARKER_KEY,
-    _app_data_dir, _command_executable, _get_registry_value, _linux_config_home,
+    ADDED_ASSOCIATIONS_SECTION,
+    DEFAULT_APPLICATIONS_SECTION,
+    APP_ID,
+    FILE_TYPES,
+    LINUX_MARKER_NAME,
+    WINDOWS_MARKER_KEY,
+    _command_executable,
+    _get_registry_value,
+    _linux_config_home,
     _standalone_executable,
 )
-from .install_path import _BEGIN, _END, _notify_windows_environment, _same_path, _split_path
+from .install_path import (
+    _BEGIN,
+    _END,
+    _notify_windows_environment,
+    _same_path,
+    _split_path,
+)
 
 
 def _remove_windows_path(executable: Path) -> None:
@@ -120,7 +133,7 @@ def _remove_linux(executable: Path) -> None:
         original = profile.read_text(encoding="utf-8")
         pattern = re.escape(_BEGIN) + r"\n.*?" + re.escape(_END) + r"\n?"
         directory = shlex.quote(str(executable.parent))
-        for block in re.finditer(pattern, original, re.S):
+        for block in re.finditer(pattern, original, re.DOTALL):
             assignments = [line for line in block[0].splitlines() if line.startswith("PATH=")]
             expected = [
                 "PATH=" + directory + "${_nox_new_path:+:$_nox_new_path}",
@@ -149,7 +162,7 @@ def _remove_linux(executable: Path) -> None:
         apps.optionxform = str
         apps.read(config, encoding="utf-8")
         changed = False
-        for section in ("Default Applications", "Added Associations"):
+        for section in (DEFAULT_APPLICATIONS_SECTION, ADDED_ASSOCIATIONS_SECTION):
             if not apps.has_section(section):
                 continue
             for *_rest, mime in FILE_TYPES:
