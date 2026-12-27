@@ -137,4 +137,4 @@ jobs:
       - name: Upload to Release
         uses: softprops/action-gh-release@v2
         with:
-          files: nox_linux.tar.gz\
+          files: nox_linux.tar.gz
