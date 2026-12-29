@@ -49,6 +49,7 @@ class ScopeDecl(Stmt):
 @dataclass
 class Raise(Stmt):
     value: Expr | None
+    cause: Expr | None = None
 
 
 @dataclass

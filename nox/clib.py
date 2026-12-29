@@ -21,9 +21,22 @@ _C_TYPE_MAP: dict[str, Any] = {
     "unsigned long": ctypes.c_ulong,
     "long long": ctypes.c_longlong,
     "unsigned long long": ctypes.c_ulonglong,
+    "int8_t": ctypes.c_int8,
+    "uint8_t": ctypes.c_uint8,
+    "int16_t": ctypes.c_int16,
+    "uint16_t": ctypes.c_uint16,
+    "int32_t": ctypes.c_int32,
+    "uint32_t": ctypes.c_uint32,
+    "int64_t": ctypes.c_int64,
+    "uint64_t": ctypes.c_uint64,
+    "intptr_t": ctypes.c_ssize_t,
+    "uintptr_t": ctypes.c_size_t,
+    "bool": ctypes.c_bool,
     "short": ctypes.c_short,
     "unsigned short": ctypes.c_ushort,
     "char": ctypes.c_char,
+    "wchar_t": ctypes.c_wchar,
+    "signed char": ctypes.c_byte,
     "unsigned char": ctypes.c_ubyte,
     "float": ctypes.c_float,
     "double": ctypes.c_double,
@@ -91,7 +104,7 @@ _FUNC_RE = re.compile(
     \s+
     (\w+)               
     \s*\(\s*
-    ([^)]*)             
+    ((?:[^()]|\([^()]*\))*)
     \)\s*;
     """,
     re.VERBOSE | re.DOTALL,
@@ -112,11 +125,31 @@ def _parse_param_type(param: str) -> Any:
     param = param.strip()
     if not param or param == "void":
         return None
-    parts = param.rsplit(None, 1)
-    type_str = parts[0].strip() if len(parts) > 1 else param
-    if type_str in {"const", "unsigned", "signed"}:
-        type_str = param
-    return _map_type(type_str)
+    if re.search(r"\(\s*\*\s*(?:\w+\s*)?\)", param):
+        return ctypes.c_void_p
+    param = re.sub(r"(?<=\*)[A-Za-z_]\w*\s*$", "", param).rstrip()
+    param = re.sub(r"\s+[A-Za-z_]\w*\s*$", "", param).rstrip()
+    if "[" in param and "]" in param:
+        param = param[:param.index("[")].rstrip() + "*"
+    return _map_type(param)
+
+
+def _split_c_parameters(params_raw: str) -> list[str]:
+    params: list[str] = []
+    depth = 0
+    start = 0
+    for index, char in enumerate(params_raw):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "," and depth == 0:
+            params.append(params_raw[start:index].strip())
+            start = index + 1
+    tail = params_raw[start:].strip()
+    if tail:
+        params.append(tail)
+    return params
 
 
 def _parse_functions(header_content: str) -> dict[str, dict[str, Any]]:
@@ -135,7 +168,7 @@ def _parse_functions(header_content: str) -> dict[str, dict[str, Any]]:
         ret_type = _map_type(ret_raw)
         arg_types = []
         if params_raw and params_raw != "void":
-            for p in params_raw.split(","):
+            for p in _split_c_parameters(params_raw):
                 pt = _parse_param_type(p)
                 if pt is not None:
                     arg_types.append(pt)
@@ -149,6 +182,7 @@ class CLib:
     def __init__(self, lib: ctypes.CDLL, name: str) -> None:
         self._lib = lib
         self._name = name
+        self._callbacks: set[CCallback] = set()
 
     def get(self, attr: str) -> Any:
         try:
@@ -172,6 +206,23 @@ class CLib:
             return result
 
         return wrapper
+
+    def __getattr__(self, attr: str) -> Any:
+        if attr.startswith("_"):
+            raise AttributeError(attr)
+        return self.get(attr)
+
+    def retain(self, callback: CCallback) -> CCallback:
+        if not isinstance(callback, CCallback):
+            raise TypeError("retain expects a clib callback")
+        callback._ensure_open()
+        self._callbacks.add(callback)
+        return callback
+
+    def release(self, callback: CCallback) -> None:
+        if callback in self._callbacks:
+            self._callbacks.remove(callback)
+            callback.close()
 
     def __repr__(self) -> str:
         return f"<CLib '{self._name}'>"
@@ -231,15 +282,267 @@ def _double_ref(value: float = 0.0) -> Any:
 
 
 def _pointer(value: Any) -> Any:
+    if isinstance(value, CBuffer):
+        return ctypes.cast(value._as_parameter_, ctypes.POINTER(ctypes.c_ubyte))
     return ctypes.pointer(value)
 
 
+def _ref(value: Any, ctype: Any) -> Any:
+    return ctype(value)
+
+
+def _cast(value: Any, ctype: Any) -> Any:
+    return ctypes.cast(value, ctype)
+
+
 def _deref(value: Any) -> Any:
-    return value.value
+    if value is None:
+        raise ValueError("Cannot dereference a null pointer")
+    if hasattr(value, "contents"):
+        return value.contents.value
+    if hasattr(value, "value"):
+        return value.value
+    raise TypeError("deref expects a C reference or pointer")
 
 
 def _set_ref(ref: Any, value: Any) -> None:
-    ref.value = value
+    target = ref.contents if hasattr(ref, "contents") else ref
+    if not hasattr(target, "value"):
+        raise TypeError("set_ref expects a C reference or pointer")
+    target.value = value
+
+
+class CBuffer:
+    """Owned mutable memory for native calls."""
+
+    def __init__(self, size_or_data: Any) -> None:
+        if isinstance(size_or_data, int):
+            if size_or_data < 0:
+                raise ValueError("buffer size cannot be negative")
+            self.size = size_or_data
+            initial = b""
+        else:
+            initial = bytes(size_or_data)
+            self.size = len(initial)
+        self._storage = ctypes.create_string_buffer(max(self.size, 1))
+        self.closed = False
+        if initial:
+            ctypes.memmove(self.address, initial, len(initial))
+
+    @property
+    def address(self) -> int:
+        self._ensure_open()
+        return ctypes.addressof(self._storage)
+
+    @property
+    def _as_parameter_(self) -> Any:
+        self._ensure_open()
+        return ctypes.c_void_p(ctypes.addressof(self._storage))
+
+    def __len__(self) -> int:
+        return self.size
+
+    def _ensure_open(self) -> None:
+        if self.closed or self._storage is None:
+            raise ValueError("buffer is closed")
+
+    def read(self, size: int | None = None, offset: int = 0) -> bytes:
+        self._ensure_open()
+        count = self.size - offset if size is None else int(size)
+        if offset < 0 or count < 0 or offset + count > self.size:
+            raise ValueError("buffer read is outside its bounds")
+        return ctypes.string_at(self.address + offset, count)
+
+    def write(self, data: Any, offset: int = 0) -> int:
+        self._ensure_open()
+        raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        if offset < 0 or offset + len(raw) > self.size:
+            raise ValueError("buffer write is outside its bounds")
+        if raw:
+            ctypes.memmove(self.address + offset, raw, len(raw))
+        return len(raw)
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self._storage = None
+
+    def __enter__(self) -> CBuffer:
+        self._ensure_open()
+        return self
+
+    def __exit__(self, _error_type, _error, _traceback) -> bool:
+        self.close()
+        return False
+
+
+class CHandle:
+    """A native handle with an explicit, idempotent destructor."""
+
+    def __init__(self, value: Any, destructor: Any, owner: Any = None) -> None:
+        if isinstance(value, ctypes.c_void_p):
+            is_null = value.value is None or value.value == 0
+        else:
+            is_null = value is None or value == 0
+        if is_null:
+            raise ValueError("handle cannot be null")
+        if not callable(destructor):
+            raise TypeError("handle destructor must be callable")
+        self._value = value
+        self._destructor = destructor
+        self._owner = owner
+        self.closed = False
+
+    @property
+    def value(self) -> Any:
+        if self.closed:
+            raise ValueError("handle is closed")
+        return self._value
+
+    @property
+    def _as_parameter_(self) -> Any:
+        return self.value
+
+    def close(self) -> None:
+        if not self.closed:
+            value = self._value
+            self._value = None
+            self.closed = True
+            destructor = self._destructor
+            try:
+                destructor(value)
+            finally:
+                self._destructor = None
+                self._owner = None
+
+    def __enter__(self) -> CHandle:
+        if self.closed:
+            raise ValueError("handle is closed")
+        return self
+
+    def __exit__(self, _error_type, _error, _traceback) -> bool:
+        self.close()
+        return False
+
+
+class CCallback:
+    """A C-callable function pointer that owns its callback trampoline."""
+
+    def __init__(
+        self,
+        function: Any,
+        restype: Any = None,
+        argtypes: list[Any] | tuple[Any, ...] | None = None,
+        owner: Any = None,
+    ) -> None:
+        if not callable(function):
+            raise TypeError("callback expects a callable")
+        self._function = function
+        self._owner = owner
+        self._last_error: BaseException | None = None
+        self._closed = False
+        signature = tuple(argtypes or ())
+        factory = ctypes.WINFUNCTYPE if sys.platform == "win32" else ctypes.CFUNCTYPE
+
+        def dispatch(*args: Any) -> Any:
+            try:
+                return function(*args)
+            except BaseException as exc:  # callback exceptions cannot cross a C ABI
+                self._last_error = exc
+                return None if restype is None else 0
+
+        self._native = factory(restype, *signature)(dispatch)
+
+    @property
+    def address(self) -> int:
+        self._ensure_open()
+        return ctypes.cast(self._native, ctypes.c_void_p).value
+
+    @property
+    def _as_parameter_(self) -> Any:
+        self._ensure_open()
+        return ctypes.cast(self._native, ctypes.c_void_p)
+
+    @property
+    def last_error(self) -> BaseException | None:
+        return self._last_error
+
+    def __call__(self, *args: Any) -> Any:
+        self._ensure_open()
+        return self._native(*args)
+
+    def raise_error(self) -> None:
+        if self._last_error is not None:
+            error = self._last_error
+            self._last_error = None
+            raise error
+
+    def _ensure_open(self) -> None:
+        if self._closed or self._native is None:
+            raise ValueError("callback is closed")
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._native = None
+        self._function = None
+        self._owner = None
+
+    def __enter__(self) -> CCallback:
+        self._ensure_open()
+        return self
+
+    def __exit__(self, _error_type, _error, _traceback) -> bool:
+        self.close()
+        return False
+
+
+def _buffer(size_or_data: Any) -> CBuffer:
+    return CBuffer(size_or_data)
+
+
+def _bytes_buffer(data: Any) -> CBuffer:
+    return CBuffer(data)
+
+
+def _handle(value: Any, destructor: Any, owner: Any = None) -> CHandle:
+    return CHandle(value, destructor, owner)
+
+
+def _callback(
+    function: Any,
+    restype: Any = None,
+    argtypes: list[Any] | tuple[Any, ...] | None = None,
+    owner: Any = None,
+) -> CCallback:
+    return CCallback(function, restype, argtypes, owner)
+
+
+def callback(
+    function: Any,
+    restype: Any = None,
+    argtypes: list[Any] | tuple[Any, ...] | None = None,
+    owner: Any = None,
+) -> CCallback:
+    return CCallback(function, restype, argtypes, owner)
+
+
+def _copy_bytes(pointer: Any, size: Any) -> bytes:
+    count = int(size)
+    if count < 0:
+        raise ValueError("byte count cannot be negative")
+    if count and not pointer:
+        raise ValueError("cannot read bytes from a null pointer")
+    if isinstance(pointer, CBuffer):
+        return pointer.read(count)
+    return ctypes.string_at(pointer, count)
+
+
+def _address(value: Any) -> int:
+    if value is None:
+        return 0
+    return ctypes.cast(value, ctypes.c_void_p).value or 0
 
 
 def _float_array(values: Any) -> Any:
@@ -284,7 +587,7 @@ def _string_buffer(size: Any) -> Any:
 
 
 def _buffer_text(buf: Any) -> str:
-    raw = bytes(buf)
+    raw = buf.read() if isinstance(buf, CBuffer) else bytes(buf)
     end = raw.find(b"\x00")
     if end >= 0:
         raw = raw[:end]
@@ -346,11 +649,19 @@ def _make_module_values() -> dict[str, Any]:
     return {
         "load": load,
         "call": call,
+        "callback": _callback,
+        "buffer": _buffer,
+        "bytes_buffer": _bytes_buffer,
+        "handle": _handle,
+        "copy_bytes": _copy_bytes,
+        "address": _address,
         "uint_ref": _uint_ref,
         "int_ref": _int_ref,
         "float_ref": _float_ref,
         "double_ref": _double_ref,
         "pointer": _pointer,
+        "ref": _ref,
+        "cast": _cast,
         "deref": _deref,
         "set_ref": _set_ref,
         "float_array": _float_array,
@@ -365,10 +676,29 @@ def _make_module_values() -> dict[str, Any]:
         "c_int": ctypes.c_int,
         "c_uint": ctypes.c_uint,
         "c_ubyte": ctypes.c_ubyte,
+        "c_byte": ctypes.c_byte,
+        "c_char": ctypes.c_char,
+        "c_short": ctypes.c_short,
+        "c_ushort": ctypes.c_ushort,
+        "c_longlong": ctypes.c_longlong,
+        "c_ulong": ctypes.c_ulong,
+        "c_ulonglong": ctypes.c_ulonglong,
+        "c_bool": ctypes.c_bool,
+        "c_wchar": ctypes.c_wchar,
+        "c_wchar_p": ctypes.c_wchar_p,
+        "c_int8": ctypes.c_int8,
+        "c_uint8": ctypes.c_uint8,
+        "c_int16": ctypes.c_int16,
+        "c_uint16": ctypes.c_uint16,
+        "c_int32": ctypes.c_int32,
+        "c_uint32": ctypes.c_uint32,
+        "c_int64": ctypes.c_int64,
+        "c_uint64": ctypes.c_uint64,
         "c_float": ctypes.c_float,
         "c_double": ctypes.c_double,
         "c_char_p": ctypes.c_char_p,
         "c_void_p": ctypes.c_void_p,
         "c_long": ctypes.c_long,
         "c_size_t": ctypes.c_size_t,
+        "c_ssize_t": ctypes.c_ssize_t,
     }

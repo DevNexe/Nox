@@ -118,7 +118,10 @@ class Parser:
             return self._with_loc(ScopeDecl(kind, names), self._previous())
         if self._match(TokenType.RAISE):
             value = None if self._check(TokenType.NEWLINE) else self._expression()
-            return self._with_loc(Raise(value), self._previous())
+            cause = None
+            if value is not None and self._match(TokenType.FROM):
+                cause = self._expression()
+            return self._with_loc(Raise(value, cause), self._previous())
         if self._match(TokenType.YIELD):
             value = None if self._check(TokenType.NEWLINE) else self._expression()
             return self._with_loc(YieldStmt(value), self._previous())

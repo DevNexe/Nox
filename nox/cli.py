@@ -571,6 +571,34 @@ def _print_error(title: str, message: str) -> None:
     console.print(f"[bold red]{title}:[/bold red] {message}")
 
 
+def _print_call_stack(exc: BaseException) -> None:
+    stack = getattr(exc, "stack", None) or []
+    if len(stack) < 2:
+        return
+    console.print("Call stack:", style="dim")
+    for frame in reversed(stack[:-1]):
+        line = frame.line if frame.line is not None else "?"
+        console.print(f"  at {frame.name} ({frame.file}:{line})", style="dim")
+
+
+def _print_exception_chain(exc: BaseException) -> None:
+    current = getattr(exc, "original_exception", exc)
+    seen = {id(current)}
+    while True:
+        cause = current.__cause__
+        if cause is None and not current.__suppress_context__:
+            cause = current.__context__
+        if cause is None:
+            return
+        cause = getattr(cause, "original_exception", cause)
+        if id(cause) in seen:
+            return
+        seen.add(id(cause))
+        name = getattr(cause, "display_name", type(cause).__name__)
+        console.print(f"Caused by {name}: {cause}", style="dim")
+        current = cause
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
     import sys
@@ -739,6 +767,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         except NoxRuntimeError as exc:
             _print_error(getattr(exc, "display_name", "RuntimeError"), str(exc))
+            _print_call_stack(exc)
+            _print_exception_chain(exc)
             return 3
         except Exception as exc:  # noqa: BLE001 - CLI reports unexpected failures at the command boundary
             _print_error("RuntimeError", str(exc))
@@ -1199,6 +1229,8 @@ def main(argv: list[str] | None = None) -> int:
 
         error_name = getattr(exc, "display_name", "RuntimeError")
         _print_error(error_name, str(exc))
+        _print_call_stack(exc)
+        _print_exception_chain(exc)
         return 3
     except FileNotFoundError as exc:
         msg = str(exc)
@@ -1225,4 +1257,6 @@ def main(argv: list[str] | None = None) -> int:
         _render_traceback_panel(error_file, error_line, None, snippet, error_line)
         console.print()
         _print_error(getattr(exc, "display_name", type(exc).__name__), str(exc))
+        _print_call_stack(exc)
+        _print_exception_chain(exc)
         return 3

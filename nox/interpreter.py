@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import http.cookiejar
 from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
@@ -297,6 +299,7 @@ class Class:
     parent: Class | None = None
     parents: list[Class] | None = None
     traits: list[str] | None = None
+    exception_base: type[BaseException] | None = None
 
     def call(
         self,
@@ -310,7 +313,16 @@ class Class:
             bound = BoundMethod(init, instance)
             bound.call(interpreter, args, kwargs)
         elif args or kwargs:
-            raise RuntimeError(f"Class '{self.name}' does not take arguments")
+            if self.exception_base is None:
+                raise RuntimeError(f"Class '{self.name}' does not take arguments")
+            instance.fields["message"] = str(args[0]) if args else ""
+            instance.fields["args"] = tuple(args)
+        if self.exception_base is not None:
+            if "message" not in instance.fields:
+                instance.fields["message"] = str(args[0]) if args else ""
+            if "args" not in instance.fields:
+                instance.fields["args"] = tuple(args)
+            return NoxRaisedException(self, instance, self.exception_base)
         return instance
 
     def get_method(self, name: str) -> Function | None:
@@ -322,6 +334,11 @@ class Class:
             if method is not None:
                 return method
         return None
+
+    def is_subclass_of(self, target: Class) -> bool:
+        if self is target:
+            return True
+        return any(parent.is_subclass_of(target) for parent in self.parents or [])
 
 
 @dataclass
@@ -343,6 +360,22 @@ class Instance:
 
     def set(self, name: str, value: Any) -> None:
         self.fields[name] = value
+
+
+class NoxRaisedException(Exception):
+    def __init__(
+        self, klass: Class, instance: Instance, native_base: type[BaseException]
+    ) -> None:
+        self.klass = klass
+        self.instance = instance
+        self.native_base = native_base
+        self.display_name = klass.name
+        self.message = str(instance.fields.get("message", ""))
+        self.args = (self.message,)
+        super().__init__(self.message)
+
+    def __str__(self) -> str:
+        return self.message
 
 
 @dataclass
@@ -513,6 +546,69 @@ def _module(name: str, values: dict[str, Any]) -> Module:
     return Module(name, values)
 
 
+@dataclass
+class RequestsResponse:
+    status_code: int
+    text: str
+    headers: dict[str, str]
+    url: str
+    content: bytes
+    reason: str = ""
+    history: list[Any] | None = None
+
+    @property
+    def ok(self) -> bool:
+        return 200 <= self.status_code < 400
+
+    @property
+    def status(self) -> int:
+        return self.status_code
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}: {self.reason}")
+
+
+class RequestsSession:
+    def __init__(self, interpreter: Any) -> None:
+        self.interpreter = interpreter
+        self.headers: dict[str, str] = {"User-Agent": "NoxRequests/0.1"}
+        self.cookies = http.cookiejar.CookieJar()
+        self.closed = False
+
+    def request(self, method: Any, url: Any, **kwargs: Any) -> RequestsResponse:
+        if self.closed:
+            raise RuntimeError("Session is closed")
+        return self.interpreter._requests_request(method, url, _session=self, **kwargs)
+
+    def get(self, url: Any, **kwargs: Any) -> RequestsResponse:
+        return self.request("GET", url, **kwargs)
+
+    def post(self, url: Any, **kwargs: Any) -> RequestsResponse:
+        return self.request("POST", url, **kwargs)
+
+    def put(self, url: Any, **kwargs: Any) -> RequestsResponse:
+        return self.request("PUT", url, **kwargs)
+
+    def patch(self, url: Any, **kwargs: Any) -> RequestsResponse:
+        return self.request("PATCH", url, **kwargs)
+
+    def delete(self, url: Any, **kwargs: Any) -> RequestsResponse:
+        return self.request("DELETE", url, **kwargs)
+
+    def head(self, url: Any, **kwargs: Any) -> RequestsResponse:
+        return self.request("HEAD", url, **kwargs)
+
+    def options(self, url: Any, **kwargs: Any) -> RequestsResponse:
+        return self.request("OPTIONS", url, **kwargs)
+
+    def close(self) -> None:
+        self.closed = True
+
+
 class ReturnSignal(Exception):
     def __init__(self, value: Any) -> None:
         self.value = value
@@ -555,10 +651,13 @@ class Interpreter:
             "float": float,
             "str": self._builtin_str,
             "bool": bool,
-            "list": list,
-            "dict": dict,
-            "set": set,
-            "tuple": tuple,
+            "list": self._builtin_list,
+            "bytes": self._builtin_bytes,
+            "bytearray": self._builtin_bytearray,
+            "memoryview": memoryview,
+            "dict": self._builtin_dict,
+            "set": self._builtin_set,
+            "tuple": self._builtin_tuple,
             "Exception": Exception,
             "ValueError": ValueError,
             "TypeError": TypeError,
@@ -567,6 +666,9 @@ class Interpreter:
             "KeyError": KeyError,
             "ZeroDivisionError": ZeroDivisionError,
             "FileNotFoundError": FileNotFoundError,
+            "StopIteration": StopIteration,
+            "iter": self._builtin_iter,
+            "next": self._builtin_next,
             "range": self._builtin_range,
             "any": lambda values: any(values),
             "all": lambda values: all(values),
@@ -594,6 +696,13 @@ class Interpreter:
         self._yield_collector: list[Any] | None = None
         self._active_exceptions: list[BaseException] = []
         self.traits: dict[str, Trait] = {}
+        for trait_name, methods in {
+            "Mapping": ["__getitem__", "__iter__", "__len__", "keys"],
+            "MutableMapping": ["__getitem__", "__setitem__", "__iter__", "__len__", "keys"],
+            "Sequence": ["__getitem__", "__iter__", "__len__"],
+            "MutableSequence": ["__getitem__", "__setitem__", "__iter__", "__len__"],
+        }.items():
+            self.traits[trait_name] = Trait(trait_name, methods)
         self.stdlib_modules: dict[str, Module] = {}
         self._install_stdlib()
 
@@ -786,6 +895,8 @@ class Interpreter:
                     globals_map=self.env.values,
                     call_handler=self._invoke_callable,
                     attribute_handler=self._get_vm_attribute,
+                    binary_handler=self._apply_binary,
+                    iterable_handler=self._iterate_value,
                 )
                 try:
                     result = vm.run(code)
@@ -803,7 +914,9 @@ class Interpreter:
                     )
                     stack = self._build_stack(line, None)
                     wrapped = NoxRuntimeError(str(exc), line=line, stack=stack)
-                    wrapped.display_name = type(exc).__name__
+                    wrapped.display_name = getattr(
+                        exc, "display_name", type(exc).__name__
+                    )
                     wrapped.original_exception = exc
                     raise wrapped from None
                 else:
@@ -884,7 +997,14 @@ class Interpreter:
                     raise RuntimeError("No active exception to reraise")
                 raise self._active_exceptions[-1]
             error = self._eval(stmt.value)
+            cause = self._eval(stmt.cause) if stmt.cause is not None else None
+            if stmt.cause is not None and cause is not None and not isinstance(
+                cause, BaseException
+            ):
+                raise TypeError("exception cause must derive from Exception")
             if isinstance(error, BaseException):
+                if stmt.cause is not None:
+                    raise error from cause
                 raise error
             raise TypeError("raise expects an exception")
         if isinstance(stmt, YieldStmt):
@@ -943,6 +1063,16 @@ class Interpreter:
             target = self._eval(stmt.target)
             index = self._eval(stmt.index)
             value = self._eval(stmt.value)
+            if isinstance(target, Instance):
+                method = target.klass.get_method("__setitem__")
+                if method is not None:
+                    self._call_function(
+                        method,
+                        [target, index, value],
+                        method,
+                        method_owner=method.owner_class,
+                    )
+                    return
             target[index] = value
             return
         if isinstance(stmt, AssignAttr):
@@ -987,6 +1117,7 @@ class Interpreter:
         if isinstance(stmt, With):
             items = stmt.items or [(stmt.expr, stmt.name)]
             acquired: list[tuple[Any, Any, bool]] = []
+            pending: BaseException | None = None
             try:
                 for item_expr, item_name in items:
                     resource = self._eval(item_expr)
@@ -1001,14 +1132,45 @@ class Interpreter:
                     self.env.set(item_name, value)
                     acquired.append((resource, enter, stmt.is_async))
                 self._exec_block(stmt.body)
-            finally:
-                for resource, enter, is_async in reversed(acquired):
+            except BaseException as exc:
+                pending = exc
+
+            for resource, enter, is_async in reversed(acquired):
+                try:
                     exit_name = "__aexit__" if is_async else "__exit__"
                     exit_method = self._get_optional_method(resource, exit_name)
                     if exit_method is not None:
-                        self._call_context_method(exit_method, (None, None, None))
+                        if pending is None or isinstance(
+                            pending, (ReturnSignal, BreakSignal, ContinueSignal)
+                        ):
+                            exit_args = (None, None, None)
+                        else:
+                            visible_error = getattr(
+                                pending, "original_exception", pending
+                            )
+                            error_type = (
+                                visible_error.klass
+                                if isinstance(visible_error, NoxRaisedException)
+                                else type(visible_error)
+                            )
+                            exit_args = (
+                                error_type,
+                                visible_error,
+                                pending.__traceback__,
+                            )
+                        exit_result = self._call_context_method(exit_method, exit_args)
+                        if isinstance(exit_result, AsyncResult):
+                            exit_result = exit_result.value
+                        if pending is not None and not isinstance(
+                            pending, (ReturnSignal, BreakSignal, ContinueSignal)
+                        ) and self._truthy(exit_result):
+                            pending = None
                     elif enter is None and hasattr(resource, "close"):
                         resource.close()
+                except BaseException as exit_error:
+                    pending = exit_error
+            if pending is not None:
+                raise pending
             return
         if isinstance(stmt, TraitDef):
             self.traits[stmt.name] = Trait(stmt.name, stmt.methods)
@@ -1031,15 +1193,33 @@ class Interpreter:
                 methods[method.name] = fn
             parent_names = stmt.parents or ([stmt.parent] if stmt.parent else [])
             parents = [self.env.get(name) for name in parent_names]
-            if any(not isinstance(item, Class) for item in parents):
+            class_parents = [item for item in parents if isinstance(item, Class)]
+            native_exception_parents = [
+                item
+                for item in parents
+                if isinstance(item, type)
+                and issubclass(item, BaseException)
+            ]
+            if len(class_parents) + len(native_exception_parents) != len(parents):
                 raise RuntimeError("Parents must be classes")
-            parent = parents[0] if parents else None
+            if len(native_exception_parents) > 1:
+                raise RuntimeError("A class can inherit from only one built-in exception")
+            parent = class_parents[0] if class_parents else None
+            exception_base = (
+                native_exception_parents[0]
+                if native_exception_parents
+                else next(
+                    (item.exception_base for item in class_parents if item.exception_base),
+                    None,
+                )
+            )
             klass = Class(
                 stmt.name,
                 methods,
                 parent=parent,
-                parents=parents,
+                parents=class_parents,
                 traits=stmt.traits or [],
+                exception_base=exception_base,
             )
             for fn in methods.values():
                 fn.owner_class = klass
@@ -1124,7 +1304,7 @@ class Interpreter:
         if isinstance(stmt, For):
             iterable = self._eval(stmt.iterable)
             completed = True
-            for item in iterable:
+            for item in self._iterate_value(iterable):
                 names = stmt.names or [stmt.name]
                 if len(names) == 1:
                     self.env.set(names[0], item)
@@ -1176,6 +1356,14 @@ class Interpreter:
                                 or getattr(ex, "display_name", None)
                                 == getattr(error_type, "__name__", None)
                             )
+                            if isinstance(original, NoxRaisedException):
+                                matches = matches or issubclass(
+                                    original.native_base, error_type
+                                )
+                        elif isinstance(error_type, Class) and isinstance(
+                            original, NoxRaisedException
+                        ):
+                            matches = original.klass.is_subclass_of(error_type)
                     if matches:
                         if error_name:
                             self.env.set(
@@ -1263,7 +1451,9 @@ class Interpreter:
         except Exception as exc:  # noqa: BLE001 - runtime boundary preserves failures for the caller
             stack = self._build_stack(line, column)
             wrapped = NoxRuntimeError(str(exc), line, column, stack=stack)
-            wrapped.display_name = type(exc).__name__
+            wrapped.display_name = getattr(
+                exc, "display_name", type(exc).__name__
+            )
             wrapped.original_exception = exc
             raise wrapped from None
 
@@ -1362,6 +1552,15 @@ class Interpreter:
         if isinstance(expr, Index):
             target = self._eval(expr.target)
             index = self._eval(expr.index)
+            if isinstance(target, Instance):
+                method = target.klass.get_method("__getitem__")
+                if method is not None:
+                    return self._call_function(
+                        method,
+                        [target, index],
+                        method,
+                        method_owner=method.owner_class,
+                    )
             return target[index]
         if isinstance(expr, Slice):
             target = self._eval(expr.target)
@@ -1392,9 +1591,9 @@ class Interpreter:
             if expr.op == "??":
                 return right if left is None else left
             if expr.op == "in":
-                return left in right
+                return self._apply_binary(left, "in", right)
             if expr.op == "not in":
-                return left not in right
+                return self._apply_binary(left, "not in", right)
             return self._apply_binary(left, expr.op, right)
         if isinstance(expr, Ternary):
             return (
@@ -1427,9 +1626,158 @@ class Interpreter:
         raise RuntimeError(f"Unknown expression {expr}")
 
     def _truthy(self, value: Any) -> bool:
+        if isinstance(value, Instance):
+            method = value.klass.get_method("__bool__")
+            if method is not None:
+                result = self._call_function(
+                    method, [value], method, method_owner=method.owner_class
+                )
+                if not isinstance(result, bool):
+                    raise TypeError("__bool__ must return a boolean")
+                return result
         return bool(value)
 
+    def _iterate_value(self, value: Any) -> Any:
+        if isinstance(value, Instance):
+            method = value.klass.get_method("__iter__")
+            if method is None:
+                raise TypeError(f"'{value.klass.name}' object is not iterable")
+            result = self._call_function(
+                method, [value], method, method_owner=method.owner_class
+            )
+            if isinstance(result, Instance):
+                next_method = result.klass.get_method("__next__")
+                if next_method is None:
+                    raise TypeError("__iter__ must return an iterator")
+
+                def iterate_nox_iterator():
+                    while True:
+                        try:
+                            yield self._call_function(
+                                next_method,
+                                [result],
+                                next_method,
+                                method_owner=next_method.owner_class,
+                            )
+                        except StopIteration:
+                            return
+
+                return iterate_nox_iterator()
+            return iter(result)
+        return iter(value)
+
+    def _builtin_iter(self, value: Any) -> Any:
+        return self._iterate_value(value)
+
+    def _builtin_next(self, iterator: Any, default: Any = ...) -> Any:
+        if isinstance(iterator, Instance):
+            method = iterator.klass.get_method("__next__")
+            if method is None:
+                raise TypeError("object is not an iterator")
+            try:
+                return self._call_function(
+                    method, [iterator], method, method_owner=method.owner_class
+                )
+            except StopIteration:
+                if default is not ...:
+                    return default
+                raise
+        if default is ...:
+            return next(iterator)
+        return next(iterator, default)
+
+    def _builtin_list(self, values: Any = ()) -> list[Any]:
+        return list(self._iterate_value(values))
+
+    def _builtin_tuple(self, values: Any = ()) -> tuple[Any, ...]:
+        return tuple(self._iterate_value(values))
+
+    def _builtin_set(self, values: Any = ()) -> set[Any]:
+        return set(self._iterate_value(values))
+
+    def _builtin_dict(self, values: Any = (), **kwargs: Any) -> dict[Any, Any]:
+        if isinstance(values, Instance):
+            values = self._iterate_value(values)
+        return dict(values, **kwargs)
+
+    def _builtin_bytes(self, values: Any = b"", encoding: str | None = None) -> bytes:
+        if isinstance(values, Instance):
+            values = self._iterate_value(values)
+        if encoding is None:
+            return bytes(values)
+        return bytes(values, encoding)
+
+    def _builtin_bytearray(
+        self, values: Any = b"", encoding: str | None = None
+    ) -> bytearray:
+        if isinstance(values, Instance):
+            values = self._iterate_value(values)
+        if encoding is None:
+            return bytearray(values)
+        return bytearray(values, encoding)
+
     def _apply_binary(self, left: Any, op: str, right: Any) -> Any:
+        if op in {"in", "not in"} and isinstance(right, Instance):
+            method = right.klass.get_method("__contains__")
+            if method is not None:
+                found = self._truthy(
+                    self._call_function(
+                        method,
+                        [right, left],
+                        method,
+                        method_owner=method.owner_class,
+                    )
+                )
+            else:
+                found = any(
+                    self._truthy(self._apply_binary(item, "==", left))
+                    for item in self._iterate_value(right)
+                )
+            return not found if op == "not in" else found
+
+        comparison_magic = {
+            "==": "__eq__",
+            "!=": "__ne__",
+            "<": "__lt__",
+            "<=": "__le__",
+            ">": "__gt__",
+            ">=": "__ge__",
+        }
+        comparison_method = comparison_magic.get(op)
+        if isinstance(left, Instance) and comparison_method is not None:
+            method = left.klass.get_method(comparison_method)
+            if method is None and op == "!=":
+                equal = left.klass.get_method("__eq__")
+                if equal is not None:
+                    return not self._truthy(
+                        self._call_function(
+                            equal, [left, right], equal, method_owner=equal.owner_class
+                        )
+                    )
+            if method is not None:
+                return self._call_function(
+                    method,
+                    [left, right],
+                    method,
+                    method_owner=method.owner_class,
+                )
+        reflected = {
+            "<": "__gt__",
+            "<=": "__ge__",
+            ">": "__lt__",
+            ">=": "__le__",
+            "==": "__eq__",
+            "!=": "__ne__",
+        }.get(op)
+        if isinstance(right, Instance) and reflected is not None:
+            method = right.klass.get_method(reflected)
+            if method is not None:
+                return self._call_function(
+                    method,
+                    [right, left],
+                    method,
+                    method_owner=method.owner_class,
+                )
         magic = {
             "+": "__add__",
             "-": "__sub__",
@@ -1533,12 +1881,19 @@ class Interpreter:
         if isinstance(value, Instance):
             method = value.klass.get_method("__len__")
             if method is not None:
-                return self._call_function(
+                result = self._call_function(
                     method, [value], method, method_owner=method.owner_class
                 )
+                if not isinstance(result, int):
+                    raise TypeError("__len__ must return an integer")
+                if result < 0:
+                    raise ValueError("__len__ returned a negative value")
+                return result
         return len(value)
 
     def _builtin_str(self, value: Any) -> str:
+        if isinstance(value, NoxRaisedException):
+            return str(value)
         if isinstance(value, Instance):
             method = value.klass.get_method("__str__")
             if method is not None:
@@ -1564,7 +1919,7 @@ class Interpreter:
                     results.append(self._eval(expr.value))
                 return
             name, iterable_expr, filters, _is_async = expr.clauses[index]
-            for item in self._eval(iterable_expr):
+            for item in self._iterate_value(self._eval(iterable_expr)):
                 self.env.set(name, item)
                 if all(self._truthy(self._eval(condition)) for condition in filters):
                     collect(index + 1)
@@ -1664,6 +2019,10 @@ class Interpreter:
         raise RuntimeError("Target is not callable")
 
     def _get_vm_attribute(self, target: Any, name: str) -> Any:
+        if isinstance(target, NoxRaisedException):
+            if name == "message":
+                return target.message
+            return target.instance.get(name)
         if isinstance(target, str):
             string_methods = {
                 "trim": lambda: target.strip(),
@@ -1719,21 +2078,58 @@ class Interpreter:
         json_data: Any = None,
         timeout: Any = 30,
     ) -> Any:
+        response = self._requests_request(
+            method, url, headers=headers, data=data, json_data=json_data, timeout=timeout
+        )
+        return {
+            "status": response.status_code,
+            "text": response.text,
+            "headers": response.headers,
+            "json": self._response_json(response),
+        }
+
+    @staticmethod
+    def _response_json(response: RequestsResponse) -> Any:
+        try:
+            return response.json()
+        except (ValueError, json.JSONDecodeError):
+            return None
+
+    def _requests_request(
+        self,
+        method: Any,
+        url: Any,
+        params: Any = None,
+        data: Any = None,
+        json_data: Any = None,
+        headers: Any = None,
+        cookies: Any = None,
+        timeout: Any = 30,
+        allow_redirects: bool = True,
+        verify: Any = True,
+        _session: RequestsSession | None = None,
+        **_kwargs: Any,
+    ) -> RequestsResponse:
         if not isinstance(method, str):
-            raise TypeError("http.request expects string method")
+            raise TypeError("requests.request expects string method")
         if not isinstance(url, str):
-            raise TypeError("http.request expects string url")
+            raise TypeError("requests.request expects string url")
         if not isinstance(timeout, (int, float)):
-            raise TypeError("http.request expects numeric timeout")
+            raise TypeError("requests.request expects numeric timeout")
 
         parsed_url = urllib.parse.urlsplit(url)
         if parsed_url.scheme.lower() not in {"http", "https"} or not parsed_url.netloc:
-            raise RuntimeError("http.request only supports http:// and https:// URLs")
+            raise RuntimeError("requests only supports http:// and https:// URLs")
 
-        req_headers: dict[str, str] = {}
+        if params is not None:
+            query = urllib.parse.urlencode(params, doseq=True)
+            if query:
+                url += ("&" if parsed_url.query else "?") + query
+
+        req_headers: dict[str, str] = dict(_session.headers) if _session else {}
         if headers is not None:
             if not isinstance(headers, dict):
-                raise RuntimeError("http.request headers must be a dict")
+                raise RuntimeError("requests headers must be a dict")
             req_headers = {str(k): str(v) for k, v in headers.items()}
 
         body_bytes: bytes | None = None
@@ -1755,39 +2151,37 @@ class Interpreter:
             else:
                 body_bytes = str(data).encode("utf-8")
 
+        if cookies:
+            cookie_items = cookies.items() if isinstance(cookies, dict) else cookies
+            req_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookie_items)
+
+        handlers: list[Any] = []
+        if _session is not None:
+            handlers.append(urllib.request.HTTPCookieProcessor(_session.cookies))
+        if not allow_redirects:
+            class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, response_headers, new_url):
+                    return None
+            handlers.append(_NoRedirect())
+        context = create_ssl_context() if verify is not False else __import__("ssl")._create_unverified_context()
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+        opener = urllib.request.build_opener(*handlers)
         req = urllib.request.Request(  # noqa: S310, RUF100
             url=url, data=body_bytes, method=method.upper(), headers=req_headers
         )
         try:
-            with urllib.request.urlopen(  # noqa: S310, RUF100
-                req, timeout=float(timeout), context=create_ssl_context()
-            ) as resp:
+            with opener.open(req, timeout=float(timeout)) as resp:
                 raw = resp.read()
-                text = raw.decode("utf-8", errors="replace")
-                out = {
-                    "status": int(resp.status),
-                    "text": text,
-                    "headers": {k: v for (k, v) in resp.headers.items()},
-                    "json": None,
-                }
-                try:
-                    out["json"] = json.loads(text)
-                except json.JSONDecodeError:
-                    pass
-                return out
+                return RequestsResponse(int(resp.status), raw.decode("utf-8", errors="replace"), dict(resp.headers.items()), resp.geturl(), raw, str(getattr(resp, "reason", "")))
         except urllib.error.HTTPError as exc:
-            text = exc.read().decode("utf-8", errors="replace")
-            out = {
-                "status": int(exc.code),
-                "text": text,
-                "headers": {k: v for (k, v) in exc.headers.items()},
-                "json": None,
-            }
-            try:
-                out["json"] = json.loads(text)
-            except json.JSONDecodeError:
-                pass
-            return out
+            raw = exc.read()
+            return RequestsResponse(int(exc.code), raw.decode("utf-8", errors="replace"), dict(exc.headers.items()), exc.geturl(), raw, str(exc.reason))
+
+    def _requests_session(self) -> RequestsSession:
+        return RequestsSession(self)
+
+    def _requests_method(self, method: str, url: Any, **kwargs: Any) -> RequestsResponse:
+        return self._requests_request(method, url, **kwargs)
 
     def _builtin_http_get(
         self, url: Any, headers: Any = None, timeout: Any = 30
@@ -2094,6 +2488,50 @@ class Interpreter:
             except KeyboardInterrupt:
                 return
 
+    @staticmethod
+    def _dotenv_values(path: Any = ".env", interpolate: bool = True) -> dict[str, str]:
+        values: dict[str, str] = {}
+        file_path = Path(str(path))
+        if not file_path.is_absolute():
+            file_path = Path.cwd() / file_path
+        if not file_path.exists():
+            return values
+        for raw_line in file_path.read_text(encoding="utf-8-sig").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].lstrip()
+            match = re.match(r"^([A-Za-z_][A-Za-z0-9_\.\-]*)\s*=\s*(.*)$", line)
+            if not match:
+                continue
+            key, value = match.groups()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                quote = value[0]
+                value = value[1:-1]
+                if quote == '"':
+                    value = re.sub(r"\\([\\\"nrt])", lambda m: {"n": "\n", "r": "\r", "t": "\t"}.get(m.group(1), m.group(1)), value)
+            else:
+                value = re.split(r"\s+#", value, maxsplit=1)[0].rstrip()
+            if interpolate:
+                value = re.sub(
+                    r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+                    lambda m: os.environ.get(m.group(1) or m.group(2), values.get(m.group(1) or m.group(2), "")),
+                    value,
+                )
+            values[key] = value
+        return values
+
+    def _dotenv_load(
+        self, path: Any = ".env", override: bool = False, interpolate: bool = True
+    ) -> bool:
+        values = self._dotenv_values(path, interpolate=interpolate)
+        for key, value in values.items():
+            if override or key not in os.environ:
+                os.environ[key] = value
+        return bool(values)
+
     def _install_stdlib(self) -> None:
         import datetime as _datetime
         import json as _json
@@ -2162,8 +2600,12 @@ class Interpreter:
                 "read": lambda path: self._resolve_fs_path(path).read_text(
                     encoding="utf-8"
                 ),
+                "read_bytes": lambda path: self._resolve_fs_path(path).read_bytes(),
                 "write": lambda path, text: self._resolve_fs_path(path).write_text(
                     str(text), encoding="utf-8"
+                ),
+                "write_bytes": lambda path, data: self._resolve_fs_path(path).write_bytes(
+                    bytes(data)
                 ),
                 "exists": lambda path: self._resolve_fs_path(path).exists(),
                 "path": lambda path: self._resolve_fs_path(str(path)),
@@ -2195,6 +2637,10 @@ class Interpreter:
             {
                 "count": lambda values: dict(_Counter(values)),
                 "Counter": _Counter,
+                "Mapping": self.traits["Mapping"],
+                "MutableMapping": self.traits["MutableMapping"],
+                "Sequence": self.traits["Sequence"],
+                "MutableSequence": self.traits["MutableSequence"],
             },
         )
 
@@ -2203,6 +2649,16 @@ class Interpreter:
             {
                 "cwd": lambda: str(_os.getcwd()),
                 "listdir": lambda path=".": _os.listdir(path),
+            },
+        )
+        dotenv_mod = _module(
+            "dotenv",
+            {
+                "load_dotenv": self._dotenv_load,
+                "dotenv_values": self._dotenv_values,
+                "get": lambda key, default=None: _os.environ.get(str(key), default),
+                "set": lambda key, value: _os.environ.__setitem__(str(key), str(value)),
+                "has": lambda key: str(key) in _os.environ,
             },
         )
 
@@ -2243,6 +2699,21 @@ class Interpreter:
                 "post": self._builtin_http_post,
             },
         )
+        requests_mod = _module(
+            "requests",
+            {
+                "request": self._requests_request,
+                "get": lambda url, **kwargs: self._requests_method("GET", url, **kwargs),
+                "post": lambda url, **kwargs: self._requests_method("POST", url, **kwargs),
+                "put": lambda url, **kwargs: self._requests_method("PUT", url, **kwargs),
+                "patch": lambda url, **kwargs: self._requests_method("PATCH", url, **kwargs),
+                "delete": lambda url, **kwargs: self._requests_method("DELETE", url, **kwargs),
+                "head": lambda url, **kwargs: self._requests_method("HEAD", url, **kwargs),
+                "options": lambda url, **kwargs: self._requests_method("OPTIONS", url, **kwargs),
+                "Session": self._requests_session,
+                "Response": RequestsResponse,
+            },
+        )
 
         async_mod = _module(
             "async",
@@ -2274,7 +2745,22 @@ class Interpreter:
         def _load_with_base(path):
             return _clib_module.load(path, base_dir=_base)
 
-        clib_values = {**_clib_module._make_module_values(), "load": _load_with_base}
+        def _make_nox_callback(function, restype=None, argtypes=None):
+            def invoke(*args):
+                return self._invoke_callable(function, list(args), {})
+
+            return _clib_module.callback(
+                invoke,
+                restype=restype,
+                argtypes=argtypes,
+                owner=(self, function),
+            )
+
+        clib_values = {
+            **_clib_module._make_module_values(),
+            "load": _load_with_base,
+            "callback": _make_nox_callback,
+        }
         clib_mod = _module("clib", clib_values)
 
         self.stdlib_modules = {
@@ -2283,10 +2769,12 @@ class Interpreter:
             "json": json_mod,
             "fs": fs_mod,
             "os": os_mod,
+            "dotenv": dotenv_mod,
             "random": random_mod,
             "datetime": datetime_mod,
             "path": path_mod,
             "http": http_mod,
+            "requests": requests_mod,
             "async": async_mod,
             "Async": async_mod,
             "asyncio": async_mod,

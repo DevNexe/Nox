@@ -803,6 +803,8 @@ class BytecodeFunction:
     closure: dict[str, Any]
     call_handler: Callable[[Any, list[Any], dict[str, Any]], Any] | None = None
     attribute_handler: Callable[[Any, str], Any] | None = None
+    binary_handler: Callable[[Any, str, Any], Any] | None = None
+    iterable_handler: Callable[[Any], Any] | None = None
 
     def call(self, args: list[Any], kwargs: dict[str, Any] | None = None) -> Any:
         local = dict(self.closure)
@@ -845,7 +847,8 @@ class BytecodeFunction:
                 value = keywords.pop(param.name)
             elif param.default is not None:
                 value = VirtualMachine(
-                    local, self.call_handler, self.attribute_handler
+                    local, self.call_handler, self.attribute_handler,
+                    self.binary_handler, self.iterable_handler
                 ).run(param.default)
             else:
                 raise TypeError(f"Missing required argument '{param.name}'")
@@ -863,7 +866,10 @@ class BytecodeFunction:
         if keywords:
             raise TypeError(f"Unexpected keyword argument '{next(iter(keywords))}'")
 
-        result = VirtualMachine(local, self.call_handler, self.attribute_handler).run(
+        result = VirtualMachine(
+            local, self.call_handler, self.attribute_handler,
+            self.binary_handler, self.iterable_handler
+        ).run(
             self.function_code.code
         )
         if self.function_code.is_async:
@@ -879,12 +885,16 @@ class VirtualMachine:
         globals_map: dict[str, Any] | None = None,
         call_handler: Callable[[Any, list[Any], dict[str, Any]], Any] | None = None,
         attribute_handler: Callable[[Any, str], Any] | None = None,
+        binary_handler: Callable[[Any, str, Any], Any] | None = None,
+        iterable_handler: Callable[[Any], Any] | None = None,
     ) -> None:
         self.globals: dict[str, Any] = {} if globals_map is None else dict(globals_map)
         self.stack: list[Any] = []
         self.constants: set[str] = set()
         self.call_handler = call_handler
         self.attribute_handler = attribute_handler
+        self.binary_handler = binary_handler
+        self.iterable_handler = iterable_handler
 
     def validate(self, code: CodeObject) -> None:
         for instruction in code.instructions:
@@ -994,6 +1004,8 @@ class VirtualMachine:
                         self.globals,
                         self.call_handler,
                         self.attribute_handler,
+                        self.binary_handler,
+                        self.iterable_handler,
                     )
                 )
             elif op == "DECORATE":
@@ -1014,7 +1026,10 @@ class VirtualMachine:
             elif op == "BINARY_OP":
                 right = self.stack.pop()
                 left = self.stack.pop()
-                self.stack.append(self._apply_binary_op(left, arg, right))
+                if self.binary_handler is not None:
+                    self.stack.append(self.binary_handler(left, arg, right))
+                else:
+                    self.stack.append(self._apply_binary_op(left, arg, right))
             elif op == "UNARY_OP":
                 value = self.stack.pop()
                 if arg == "+":
@@ -1065,7 +1080,10 @@ class VirtualMachine:
                     pc = arg
                     continue
             elif op == "GET_ITER":
-                self.stack.append(iter(self.stack.pop()))
+                value = self.stack.pop()
+                if self.iterable_handler is not None:
+                    value = self.iterable_handler(value)
+                self.stack.append(iter(value))
             elif op == "FOR_ITER":
                 iterator = self.stack[-1]
                 try:
