@@ -2632,6 +2632,33 @@ class Interpreter:
                 "compile": _re.compile,
             },
         )
+        ansi_colors = {
+            "black": 30, "red": 31, "green": 32, "yellow": 33,
+            "blue": 34, "magenta": 35, "cyan": 36, "white": 37,
+            "gray": 90,
+        }
+
+        def _richtext_style(value: Any, code: Any, enabled: bool = True) -> str:
+            text = str(value)
+            if not enabled:
+                return text
+            return f"\033[{int(code)}m{text}\033[0m"
+
+        richtext_mod = _module(
+            "richtext",
+            {
+                "style": _richtext_style,
+                "color": lambda value, name, enabled=True: _richtext_style(
+                    value, ansi_colors.get(str(name).lower(), 37), enabled
+                ),
+                "bold": lambda value, enabled=True: _richtext_style(value, 1, enabled),
+                "dim": lambda value, enabled=True: _richtext_style(value, 2, enabled),
+                "italic": lambda value, enabled=True: _richtext_style(value, 3, enabled),
+                "underline": lambda value, enabled=True: _richtext_style(value, 4, enabled),
+                "strip": lambda value: _re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", str(value)),
+                "colors": list(ansi_colors),
+            },
+        )
         collections_mod = _module(
             "collections",
             {
@@ -2787,6 +2814,7 @@ class Interpreter:
             "clib": clib_mod,
             "collections": collections_mod,
             "regex": regex_mod,
+            "richtext": richtext_mod,
         }
 
         self.env.set("http", http_mod)
