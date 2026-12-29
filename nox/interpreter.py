@@ -2478,7 +2478,8 @@ class Interpreter:
                 for k, v in headers.items():
                     self.send_header(k, str(v))
                 self.end_headers()
-                self.wfile.write(body_bytes)
+                if self.command.upper() != "HEAD":
+                    self.wfile.write(body_bytes)
                 if log_enabled:
                     print(
                         f"{self.command} {parsed.path} {int(status)}",
@@ -2490,6 +2491,21 @@ class Interpreter:
                 self._handle()
 
             def do_POST(self) -> None:
+                self._handle()
+
+            def do_PUT(self) -> None:
+                self._handle()
+
+            def do_PATCH(self) -> None:
+                self._handle()
+
+            def do_DELETE(self) -> None:
+                self._handle()
+
+            def do_HEAD(self) -> None:
+                self._handle()
+
+            def do_OPTIONS(self) -> None:
                 self._handle()
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, ARG002
