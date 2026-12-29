@@ -66,6 +66,8 @@ def _updated_entries(entries: list[str], executable: Path, version: str,
     name = "nox.exe" if os.name == "nt" else "nox"
     kept: list[str] = []
     removed: list[Path] = []
+    current = _version_key(version)
+    preferred_nox_exists = False
     for entry in entries:
         expanded = Path(os.path.expandvars(entry.strip('"'))).expanduser()
         if _same_path(expanded, directory):
@@ -77,13 +79,23 @@ def _updated_entries(entries: list[str], executable: Path, version: str,
             resolved = candidate.resolve()
             if resolved not in versions:
                 versions[resolved] = _nox_version(resolved)
-            current = _version_key(version)
             old = versions[resolved]
             older = current is not None and old is not None and old < current
         if older:
             removed.append(candidate.resolve())
         else:
             kept.append(entry)
+            if versions is None:
+                existing_version = _nox_version(candidate)
+            else:
+                resolved = candidate.resolve()
+                if resolved not in versions:
+                    versions[resolved] = _nox_version(resolved)
+                existing_version = versions[resolved]
+            if current is not None and existing_version is not None and existing_version >= current:
+                preferred_nox_exists = True
+    if preferred_nox_exists:
+        return kept, removed
     # Preserve the precedence of unrelated or newer programs named nox.
     occupied = any((Path(os.path.expandvars(p.strip('"'))) / name).is_file() for p in kept)
     return (kept + [str(directory)] if occupied else [str(directory)] + kept), removed
