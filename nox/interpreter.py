@@ -2608,6 +2608,12 @@ class Interpreter:
                     bytes(data)
                 ),
                 "exists": lambda path: self._resolve_fs_path(path).exists(),
+                "script_dir": lambda: str(
+                    self.current_file.resolve().parent
+                    if self.current_file is not None
+                    and str(self.current_file) != "<repl>"
+                    else (self.base_dir or Path.cwd()).resolve()
+                ),
                 "path": lambda path: self._resolve_fs_path(str(path)),
                 "mkdir": lambda path, parents=True, exist_ok=True: (
                     self._resolve_fs_path(str(path)).mkdir(
