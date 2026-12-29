@@ -632,6 +632,7 @@ class Interpreter:
     ) -> None:
         self.base_dir = base_dir
         self.current_file = current_file
+        self.script_file = current_file
         self.argv = list(argv or [])
         self.module_cache = module_cache if module_cache is not None else {}
         self.builtins = {
@@ -2609,9 +2610,9 @@ class Interpreter:
                 ),
                 "exists": lambda path: self._resolve_fs_path(path).exists(),
                 "script_dir": lambda: str(
-                    self.current_file.resolve().parent
-                    if self.current_file is not None
-                    and str(self.current_file) != "<repl>"
+                    self.script_file.resolve().parent
+                    if self.script_file is not None
+                    and str(self.script_file) != "<repl>"
                     else (self.base_dir or Path.cwd()).resolve()
                 ),
                 "path": lambda path: self._resolve_fs_path(str(path)),
@@ -3008,6 +3009,7 @@ class Interpreter:
             module_cache=self.module_cache,
             current_file=module_path,
         )
+        module_interpreter.script_file = self.script_file
         module_interpreter.env = module_env
         module_interpreter._install_stdlib()
         module_interpreter.run(program)
