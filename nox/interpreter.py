@@ -707,7 +707,7 @@ class Interpreter:
         self.stdlib_modules: dict[str, Module] = {}
         self._install_stdlib()
 
-        self.builtins["http"] = self.env.get("http")
+        self.builtins["network"] = self.env.get("network")
         self.builtins["string"] = self.env.get("string")
         self.builtins["fs"] = self.env.get("fs")
 
@@ -2212,6 +2212,7 @@ class Interpreter:
         import http.server
         import json as _json
         import socketserver
+        import ssl
         import sys as _sys
         from urllib.parse import parse_qs, urlparse
 
@@ -2234,9 +2235,27 @@ class Interpreter:
 
         static_dir = None
         log_enabled = True
+        mode = "http"
+        use_https = False
+        certfile = None
+        keyfile = None
         if isinstance(options, dict):
             static_dir = options.get("static")
             log_enabled = options.get("log", True)
+            mode = str(options.get("mode", "http")).lower()
+            use_https = options.get("https", False) is True
+            certfile = options.get("certfile")
+            keyfile = options.get("keyfile")
+
+        if use_https:
+            mode = "https"
+
+        if mode not in {"http", "https"}:
+            raise ValueError("network.serve mode must be 'http' or 'https'")
+        if mode == "https" and (not certfile or not keyfile):
+            raise ValueError("network.serve with https=true requires certfile and keyfile")
+        if mode == "http" and (certfile or keyfile):
+            raise ValueError("certfile and keyfile require https=true")
 
         static_root = None
         if isinstance(static_dir, str) and static_dir.strip():
@@ -2476,11 +2495,18 @@ class Interpreter:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, ARG002
                 return
 
-        with socketserver.TCPServer(("", port), Handler) as httpd:
+        with socketserver.ThreadingTCPServer(("", port), Handler) as httpd:
+            if mode == "https":
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                context.load_cert_chain(
+                    str(self._resolve_fs_path(certfile)),
+                    str(self._resolve_fs_path(keyfile)),
+                )
+                httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
             try:
                 if log_enabled:
                     print(
-                        f"* Running on http://127.0.0.1:{port}",
+                        f"* Running on {mode}://127.0.0.1:{port}",
                         file=_sys.__stdout__,
                         flush=True,
                     )
@@ -2724,15 +2750,7 @@ class Interpreter:
             },
         )
 
-        http_mod = _module(
-            "http",
-            {
-                "serve": self._builtin_http_serve,
-                "request": self._builtin_http_request,
-                "get": self._builtin_http_get,
-                "post": self._builtin_http_post,
-            },
-        )
+        network_mod = _module("network", {"serve": self._builtin_http_serve})
         requests_mod = _module(
             "requests",
             {
@@ -2807,7 +2825,7 @@ class Interpreter:
             "random": random_mod,
             "datetime": datetime_mod,
             "path": path_mod,
-            "http": http_mod,
+            "network": network_mod,
             "requests": requests_mod,
             "async": async_mod,
             "Async": async_mod,
@@ -2824,7 +2842,7 @@ class Interpreter:
             "richtext": richtext_mod,
         }
 
-        self.env.set("http", http_mod)
+        self.env.set("network", network_mod)
         self.env.set("string", string_mod)
         self.env.set("fs", fs_mod)
         self.env.set("regex", regex_mod)
