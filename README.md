@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/static/v1?label=license&message=MIT&color=111111&labelColor=111111&style=flat&logo=opensourceinitiative&logoColor=white)](LICENSE)
 [![Python](https://img.shields.io/static/v1?label=python&message=3.12%2B&color=111111&labelColor=111111&style=flat&logo=python&logoColor=white)](https://python.org)
 [![Platform](https://img.shields.io/static/v1?label=platform&message=Windows%20%7C%20Linux&color=111111&labelColor=111111&style=flat)](#)
-[![Platform](https://img.shields.io/github/v/release/DevNexe/Nox?label=latest%20release&color=111111&labelColor=111111&style=flat&logo=github&logoColor=white)](https://github.com/DevNexe/Nox/releases/latest)
+[![Release](https://img.shields.io/github/v/release/DevNexe/Nox?label=latest%20release&color=111111&labelColor=111111&style=flat&logo=github&logoColor=white)](https://github.com/DevNexe/Nox/releases/latest)
 [![Website](https://img.shields.io/badge/Nox%20website-111111?style=flat)](https://devnexe.github.io)
 
 </div>
