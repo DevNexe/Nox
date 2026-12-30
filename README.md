@@ -1,6 +1,14 @@
 <p align="center">
-  <img src="./assets/banner.svg" width="100%">
+  <img src="./assets/banner.svg" alt="Баннер проекта" width="100%">
 </p>
+
+<div align="center">
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.12%2B-blue)](https://python.org)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-blue)](#)
+
+</div>
 
 ---
 
