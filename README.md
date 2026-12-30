@@ -9,6 +9,7 @@
 [![Platform](https://img.shields.io/static/v1?label=platform&message=Windows%20%7C%20Linux&color=111111&labelColor=111111&style=flat)](#)
 [![Release](https://img.shields.io/github/v/release/DevNexe/Nox?label=latest%20release&color=111111&labelColor=111111&style=flat&logo=github&logoColor=white)](https://github.com/DevNexe/Nox/releases/latest)
 [![Website](https://img.shields.io/badge/Nox%20website-111111?style=flat)](https://devnexe.github.io)
+[![Docs](https://img.shields.io/badge/Nox%20documentation-111111?style=flat)](https://devnexe.github.io/docs/)
 
 </div>
 
