@@ -24,7 +24,6 @@ KEYWORDS = {
     "pass": TokenType.PASS,
     "times": TokenType.TIMES,
     "connect": TokenType.CONNECT,
-    "import": TokenType.CONNECT,
     "from": TokenType.FROM,
     "as": TokenType.AS,
     "lambda": TokenType.LAMBDA,
