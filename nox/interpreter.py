@@ -547,7 +547,7 @@ def _module(name: str, values: dict[str, Any]) -> Module:
 
 
 @dataclass
-class RequestsResponse:
+class NetworkResponse:
     status_code: int
     text: str
     headers: dict[str, str]
@@ -572,37 +572,37 @@ class RequestsResponse:
             raise RuntimeError(f"HTTP {self.status_code}: {self.reason}")
 
 
-class RequestsSession:
+class NetworkSession:
     def __init__(self, interpreter: Any) -> None:
         self.interpreter = interpreter
-        self.headers: dict[str, str] = {"User-Agent": "NoxRequests/0.1"}
+        self.headers: dict[str, str] = {"User-Agent": "NoxNetwork/0.1"}
         self.cookies = http.cookiejar.CookieJar()
         self.closed = False
 
-    def request(self, method: Any, url: Any, **kwargs: Any) -> RequestsResponse:
+    def request(self, method: Any, url: Any, **kwargs: Any) -> NetworkResponse:
         if self.closed:
             raise RuntimeError("Session is closed")
-        return self.interpreter._requests_request(method, url, _session=self, **kwargs)
+        return self.interpreter._network_request(method, url, _session=self, **kwargs)
 
-    def get(self, url: Any, **kwargs: Any) -> RequestsResponse:
+    def get(self, url: Any, **kwargs: Any) -> NetworkResponse:
         return self.request("GET", url, **kwargs)
 
-    def post(self, url: Any, **kwargs: Any) -> RequestsResponse:
+    def post(self, url: Any, **kwargs: Any) -> NetworkResponse:
         return self.request("POST", url, **kwargs)
 
-    def put(self, url: Any, **kwargs: Any) -> RequestsResponse:
+    def put(self, url: Any, **kwargs: Any) -> NetworkResponse:
         return self.request("PUT", url, **kwargs)
 
-    def patch(self, url: Any, **kwargs: Any) -> RequestsResponse:
+    def patch(self, url: Any, **kwargs: Any) -> NetworkResponse:
         return self.request("PATCH", url, **kwargs)
 
-    def delete(self, url: Any, **kwargs: Any) -> RequestsResponse:
+    def delete(self, url: Any, **kwargs: Any) -> NetworkResponse:
         return self.request("DELETE", url, **kwargs)
 
-    def head(self, url: Any, **kwargs: Any) -> RequestsResponse:
+    def head(self, url: Any, **kwargs: Any) -> NetworkResponse:
         return self.request("HEAD", url, **kwargs)
 
-    def options(self, url: Any, **kwargs: Any) -> RequestsResponse:
+    def options(self, url: Any, **kwargs: Any) -> NetworkResponse:
         return self.request("OPTIONS", url, **kwargs)
 
     def close(self) -> None:
@@ -2070,33 +2070,14 @@ class Interpreter:
             return value.value
         return value
 
-    def _builtin_http_request(
-        self,
-        method: Any,
-        url: Any,
-        headers: Any = None,
-        data: Any = None,
-        json_data: Any = None,
-        timeout: Any = 30,
-    ) -> Any:
-        response = self._requests_request(
-            method, url, headers=headers, data=data, json_data=json_data, timeout=timeout
-        )
-        return {
-            "status": response.status_code,
-            "text": response.text,
-            "headers": response.headers,
-            "json": self._response_json(response),
-        }
-
     @staticmethod
-    def _response_json(response: RequestsResponse) -> Any:
+    def _response_json(response: NetworkResponse) -> Any:
         try:
             return response.json()
         except (ValueError, json.JSONDecodeError):
             return None
 
-    def _requests_request(
+    def _network_request(
         self,
         method: Any,
         url: Any,
@@ -2108,19 +2089,19 @@ class Interpreter:
         timeout: Any = 30,
         allow_redirects: bool = True,
         verify: Any = True,
-        _session: RequestsSession | None = None,
+        _session: NetworkSession | None = None,
         **_kwargs: Any,
-    ) -> RequestsResponse:
+    ) -> NetworkResponse:
         if not isinstance(method, str):
-            raise TypeError("requests.request expects string method")
+            raise TypeError("network.request expects string method")
         if not isinstance(url, str):
-            raise TypeError("requests.request expects string url")
+            raise TypeError("network.request expects string url")
         if not isinstance(timeout, (int, float)):
-            raise TypeError("requests.request expects numeric timeout")
+            raise TypeError("network.request expects numeric timeout")
 
         parsed_url = urllib.parse.urlsplit(url)
         if parsed_url.scheme.lower() not in {"http", "https"} or not parsed_url.netloc:
-            raise RuntimeError("requests only supports http:// and https:// URLs")
+            raise RuntimeError("network only supports http:// and https:// URLs")
 
         if params is not None:
             query = urllib.parse.urlencode(params, doseq=True)
@@ -2130,7 +2111,7 @@ class Interpreter:
         req_headers: dict[str, str] = dict(_session.headers) if _session else {}
         if headers is not None:
             if not isinstance(headers, dict):
-                raise RuntimeError("requests headers must be a dict")
+                raise RuntimeError("network headers must be a dict")
             req_headers = {str(k): str(v) for k, v in headers.items()}
 
         body_bytes: bytes | None = None
@@ -2173,40 +2154,18 @@ class Interpreter:
         try:
             with opener.open(req, timeout=float(timeout)) as resp:
                 raw = resp.read()
-                return RequestsResponse(int(resp.status), raw.decode("utf-8", errors="replace"), dict(resp.headers.items()), resp.geturl(), raw, str(getattr(resp, "reason", "")))
+                return NetworkResponse(int(resp.status), raw.decode("utf-8", errors="replace"), dict(resp.headers.items()), resp.geturl(), raw, str(getattr(resp, "reason", "")))
         except urllib.error.HTTPError as exc:
             raw = exc.read()
-            return RequestsResponse(int(exc.code), raw.decode("utf-8", errors="replace"), dict(exc.headers.items()), exc.geturl(), raw, str(exc.reason))
+            return NetworkResponse(int(exc.code), raw.decode("utf-8", errors="replace"), dict(exc.headers.items()), exc.geturl(), raw, str(exc.reason))
 
-    def _requests_session(self) -> RequestsSession:
-        return RequestsSession(self)
+    def _network_session(self) -> NetworkSession:
+        return NetworkSession(self)
 
-    def _requests_method(self, method: str, url: Any, **kwargs: Any) -> RequestsResponse:
-        return self._requests_request(method, url, **kwargs)
+    def _network_method(self, method: str, url: Any, **kwargs: Any) -> NetworkResponse:
+        return self._network_request(method, url, **kwargs)
 
-    def _builtin_http_get(
-        self, url: Any, headers: Any = None, timeout: Any = 30
-    ) -> Any:
-        return self._builtin_http_request("GET", url, headers=headers, timeout=timeout)
-
-    def _builtin_http_post(
-        self,
-        url: Any,
-        headers: Any = None,
-        data: Any = None,
-        json_data: Any = None,
-        timeout: Any = 30,
-    ) -> Any:
-        return self._builtin_http_request(
-            "POST",
-            url,
-            headers=headers,
-            data=data,
-            json_data=json_data,
-            timeout=timeout,
-        )
-
-    def _builtin_http_serve(
+    def _builtin_network_serve(
         self, routes: Any, port: Any = 8080, options: Any = None
     ) -> None:
         import http.server
@@ -2217,19 +2176,19 @@ class Interpreter:
         from urllib.parse import parse_qs, urlparse
 
         if not isinstance(port, int):
-            raise TypeError("http.serve expects integer port")
+            raise TypeError("network.serve expects integer port")
         if not isinstance(routes, list):
-            raise TypeError("http.serve expects list of routes")
+            raise TypeError("network.serve expects list of routes")
 
         compiled: list[tuple[str, list[str], Any]] = []
         for route in routes:
             if not isinstance(route, dict):
-                raise TypeError("http.serve route must be a dict")
+                raise TypeError("network.serve route must be a dict")
             method = route.get("method")
             path = route.get("path")
             handler = route.get("handler")
             if not isinstance(method, str) or not isinstance(path, str):
-                raise TypeError("http.serve route requires method and path")
+                raise TypeError("network.serve route requires method and path")
             parts = [p for p in path.strip("/").split("/") if p != ""]
             compiled.append((method.upper(), parts, handler))
 
@@ -2766,20 +2725,20 @@ class Interpreter:
             },
         )
 
-        network_mod = _module("network", {"serve": self._builtin_http_serve})
-        requests_mod = _module(
-            "requests",
+        network_mod = _module(
+            "network",
             {
-                "request": self._requests_request,
-                "get": lambda url, **kwargs: self._requests_method("GET", url, **kwargs),
-                "post": lambda url, **kwargs: self._requests_method("POST", url, **kwargs),
-                "put": lambda url, **kwargs: self._requests_method("PUT", url, **kwargs),
-                "patch": lambda url, **kwargs: self._requests_method("PATCH", url, **kwargs),
-                "delete": lambda url, **kwargs: self._requests_method("DELETE", url, **kwargs),
-                "head": lambda url, **kwargs: self._requests_method("HEAD", url, **kwargs),
-                "options": lambda url, **kwargs: self._requests_method("OPTIONS", url, **kwargs),
-                "Session": self._requests_session,
-                "Response": RequestsResponse,
+                "serve": self._builtin_network_serve,
+                "request": self._network_request,
+                "get": lambda url, **kwargs: self._network_method("GET", url, **kwargs),
+                "post": lambda url, **kwargs: self._network_method("POST", url, **kwargs),
+                "put": lambda url, **kwargs: self._network_method("PUT", url, **kwargs),
+                "patch": lambda url, **kwargs: self._network_method("PATCH", url, **kwargs),
+                "delete": lambda url, **kwargs: self._network_method("DELETE", url, **kwargs),
+                "head": lambda url, **kwargs: self._network_method("HEAD", url, **kwargs),
+                "options": lambda url, **kwargs: self._network_method("OPTIONS", url, **kwargs),
+                "Session": self._network_session,
+                "Response": NetworkResponse,
             },
         )
 
@@ -2842,7 +2801,6 @@ class Interpreter:
             "datetime": datetime_mod,
             "path": path_mod,
             "network": network_mod,
-            "requests": requests_mod,
             "async": async_mod,
             "Async": async_mod,
             "asyncio": async_mod,
