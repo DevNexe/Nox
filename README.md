@@ -292,7 +292,7 @@ Nox is under active development. The runtime utilizes both an AST interpreter an
 
 ## License
 
-Distributed under the MIT License. See [`LICENSE`](LICENSE) for details.
+Distributed under the MIT License.
 
 <p align="center">
   <a href="LICENSE">
