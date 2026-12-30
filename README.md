@@ -1,20 +1,20 @@
 <p align="center">
-  <img src="./assets/banner.svg" alt="Баннер проекта" width="100%">
+  <img src="./assets/banner.svg" alt="Nox — A clean, expressive programming language built from scratch." width="100%">
 </p>
 
 <div align="center">
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.12%2B-blue)](https://python.org)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-blue)](#)
+[![License: MIT](https://img.shields.io/static/v1?label=license&message=MIT&color=111111&labelColor=111111&style=flat&logo=opensourceinitiative&logoColor=white)](LICENSE)
+[![Python](https://img.shields.io/static/v1?label=python&message=3.12%2B&color=111111&labelColor=111111&style=flat&logo=python&logoColor=white)](https://python.org)
+[![Platform](https://img.shields.io/static/v1?label=platform&message=Windows%20%7C%20Linux&color=111111&labelColor=111111&style=flat)](#)
+[![Platform](https://img.shields.io/github/v/release/DevNexe/Nox?label=latest%20release&color=111111&labelColor=111111&style=flat&logo=github&logoColor=white)](https://github.com/DevNexe/Nox/releases/latest)
+[![Website](https://img.shields.io/badge/Nox%20website-111111?style=flat)](https://devnexe.github.io)
 
 </div>
 
----
-
 ## What is Nox?
 
-Nox is a Python-like scripting language with its own parser, interpreter, bytecode compiler, and virtual machine.
+Nox is a Python-like programming language with its own parser, interpreter, bytecode compiler, and virtual machine.
 
 ## Requirements
 
@@ -61,7 +61,7 @@ nox hello.nox
 
 > Replace `nox` with `python -m nox` if running from source without an active alias/binary.
 
-### Run Your First Script
+### Run Your First Code
 
 1. Create a file named `hello.nox`:
    ```nox
@@ -69,7 +69,7 @@ nox hello.nox
    display("Hello, " + name)
    ```
 
-2. Execute the script:
+2. Execute the code:
    ```bash
    nox hello.nox
    ```
@@ -91,12 +91,12 @@ Nox automatically looks for an entry point in this order: `__main__.nox` → `ma
 
 | Command | Description |
 | :--- | :--- |
-| `nox script.nox` | Execute a script |
+| `nox main.nox` | Execute a code |
 | `nox` | Launch the REPL |
 | `nox dump file.noxc` | Save bytecode instructions to `file.noxc.dump` |
-| `nox profile script.nox` | Profile script performance |
-| `nox fmt script.nox` | Format script source code |
-| `nox lint script.nox` | Run linter on script |
+| `nox profile main.nox` | Profile code performance |
+| `nox fmt main.nox` | Format source code |
+| `nox lint main.nox` | Run linter on code |
 | `nox test` | Run test suite |
 | `nox package list` | List installed packages |
 | `nox package install` | Install dependencies from `nox.toml` |
@@ -157,7 +157,7 @@ their original installation method.
 
 ### Running External Commands
 
-Nox scripts can start a program directly with `process.run`, passing the
+Nox code can start a program directly with `process.run`, passing the
 executable and each argument separately:
 
 ```nox
@@ -215,7 +215,7 @@ Once installed, invoke the library command directly:
 nox docs
 ```
 
-Arguments passed after the command are available inside the script via the `argv` list:
+Arguments passed after the command are available inside the code via the `argv` list:
 ```nox
 if len(argv) > 0:
     display(argv[0])
@@ -225,7 +225,7 @@ if len(argv) > 0:
 
 ## Bytecode Cache
 
-Nox automatically compiles scripts and caches bytecode alongside source files:
+Nox automatically compiles code and caches bytecode alongside source files:
 
 ```text
 project/
@@ -293,3 +293,9 @@ Nox is under active development. The runtime utilizes both an AST interpreter an
 ## License
 
 Distributed under the MIT License. See [`LICENSE`](LICENSE) for details.
+
+<p align="center">
+  <a href="LICENSE">
+    <img src="./assets/footer.svg" alt="Nox — Built from scratch. See LICENSE for details." width="100%">
+  </a>
+</p>
